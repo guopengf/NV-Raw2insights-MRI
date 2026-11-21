@@ -198,7 +198,8 @@ class FullCase:
             raise ValueError("Window indices out of bounds")
         full = np.empty((e, len(frames), nc, len(slices), z, y), np.complex64)
         for j, ti in enumerate(frames):
-            full[:, j] = np.take(self.hybrid[:, ti], slices, axis=2)
+            # Index the memmap directly: np.take would first copy the whole frame (all x) into memory.
+            full[:, j] = self.hybrid[:, ti][:, :, slices]
         local_mask = mask[frames].astype(np.float32)
         measured = full * local_mask[None, :, None, None]
         count = local_mask.sum() * e * nc * len(slices)
