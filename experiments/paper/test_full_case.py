@@ -157,6 +157,46 @@ def test_completion_marker_skip_lock_and_failed_overwrite(case_and_truth, tmp_pa
     assert discover(directory) == []
 
 
+@pytest.mark.parametrize("windows_per_pass", [1, 4])
+def test_several_windows_per_pass_give_the_same_case_and_loader_errors_surface(case_and_truth, tmp_path, windows_per_pass):
+    from .common.prediction_io import discover
+
+    case, truth, guard = case_and_truth
+    data = FullCase(case, tmp_path / "cache", guard)
+    directory = guard.directory(tmp_path / "predictions")
+    request = {"experiment": "synthetic", "method": "ours", "case_id": case["case_id"], "R": 10,
+               "dataset_group": "train", "shape": list(truth.shape), "axes": "etzyx",
+               "config_sha256": "config-v1", "source_signature": data.signature,
+               "window": {"frames": 5, "slices": 3, "merge": "center"}, "mask": {"sha256": "test-mask"}}
+
+    class CenterFrame:
+        provenance = {}
+        sizes = []
+
+        def __call__(self, batch):
+            self.sizes.append(batch["kspace"].shape[0])
+            pred = sense_adjoint(batch["kspace"], batch["coils"], batch["mask"]).numpy()
+            return np.repeat(pred[:, :, 2:3], 5, axis=2)
+
+    predictor = CenterFrame()
+    mask = np.ones((truth.shape[1], *truth.shape[2:4]), np.uint8)
+    reconstruct(data, predictor, directory, guard, request, mask, windows_per_pass=windows_per_pass)
+    np.testing.assert_allclose(load_prediction(discover(directory)[0]), truth, atol=2e-6)
+    count = truth.shape[1] * truth.shape[-1]
+    assert sum(predictor.sizes) == count and max(predictor.sizes) == windows_per_pass
+    assert json.loads((directory / "reconstruction.json").read_text())["windows"] == count
+
+    class BrokenLoader:
+        shape, params, signature = data.shape, data.params, data.signature
+
+        def batch(self, *args):
+            raise OSError("synthetic loader failure")
+
+    with pytest.raises(OSError, match="loader failure"):
+        reconstruct(BrokenLoader(), predictor, directory, guard, request, mask, overwrite=True, windows_per_pass=windows_per_pass)
+    assert not (directory / "inference.lock").exists()
+
+
 def test_metric_adapter_passes_original_axes_mask_corrmap_and_case_venc(case_and_truth, tmp_path):
     from .evaluate import score
 
