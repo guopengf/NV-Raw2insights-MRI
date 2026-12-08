@@ -1144,6 +1144,34 @@ class HybridRestormer(nn.Module):
         return out, (out_dec2, out_dec3, out_enc4)
 
 
+def cg_data_consistency(z, ref_image, mask, sens, lam, iterations):
+    """Solve (A^H A + lam I) m = A^H y + lam z by conjugate gradients started at z, one system per batch image.
+
+    A = mask * centred FFT * coil maps. z: coil-combined estimate (B,1,H,W,2); ref_image: zero-filled coil images
+    (B,C,H,W,2); mask: sampled k-space positions (B,C,H,W,2); sens: coil maps (B,C,H,W,2). Returns m (B,1,H,W,2).
+    One iteration is a gradient step with the optimal step size (the soft DC is that step with size 1)."""
+
+    def gram(v):  # A^H A v
+        kspace = fftn_centered(sensitivity_map_expand(v, sens), spatial_dims=2) * mask
+        return sensitivity_map_reduce(ifftn_centered(kspace, spatial_dims=2), sens)
+
+    def dot(a, b):
+        return (a * b).sum(dim=(1, 2, 3, 4), keepdim=True)
+
+    measured = ifftn_centered(fftn_centered(ref_image, spatial_dims=2) * mask, spatial_dims=2)
+    rhs = sensitivity_map_reduce(measured, sens) + lam * z
+    x = z
+    r = rhs - gram(x) - lam * x
+    p, rs = r, dot(r, r)
+    for _ in range(iterations):
+        ap = gram(p) + lam * p
+        alpha = rs / dot(p, ap).clamp_min(1e-20)
+        x, r = x + alpha * p, r - alpha * ap
+        new = dot(r, r)
+        p, rs = r + (new / rs.clamp_min(1e-20)) * p, new
+    return x
+
+
 class restormer_mri(nn.Module):
     def __init__(self, args, use_acs_region=None, last_cascade=False, first_cascade=False):
         super().__init__()
@@ -1348,8 +1376,32 @@ class restormer_mri(nn.Module):
         else:
             self.dc_weight = nn.Parameter(torch.ones(1))
 
+        # phase3.data_consistency.mode: "soft" (default: the per-coil weighted replacement below) or "cg"
+        # (a coil-combined conjugate-gradient solve in every cascade, with a learned weight lam).
+        dc_cfg = getattr(phase3, "data_consistency", None) if phase3 is not None else None
+        self.dc_mode = str(getattr(dc_cfg, "mode", "soft")).lower() if dc_cfg is not None else "soft"
+        if self.dc_mode not in {"soft", "cg"}:
+            raise ValueError(f"phase3.data_consistency.mode must be 'soft' or 'cg', got {self.dc_mode!r}")
+        dc_where = str(getattr(dc_cfg, "cascades", "all")).lower() if dc_cfg is not None else "all"
+        if dc_where not in {"all", "last"}:
+            raise ValueError(f"phase3.data_consistency.cascades must be 'all' or 'last', got {dc_where!r}")
+        if dc_where == "last" and not self.last_cascade:
+            self.dc_mode = "soft"  # CG only finishes the reconstruction; earlier cascades keep the step they were trained with
+        if self.dc_mode == "cg":
+            if not self.use_csm or self.num_reduced_coils != 1 or self.gd:
+                raise ValueError("CG data consistency needs coil maps, one combined image (num_reduced_coils=1) and gd off.")
+            self.dc_cg_iterations = int(getattr(dc_cfg, "iterations", 10))
+            lam_init = float(getattr(dc_cfg, "lambda_init", 0.05))
+            if self.dc_cg_iterations < 1 or lam_init <= 0:
+                raise ValueError("phase3.data_consistency needs iterations >= 1 and lambda_init > 0")
+            # lam(R) = softplus(a + b * log(R / 30)): a starts at lambda_init, b (the dependence on R) at 0.
+            self.dc_lambda = nn.Parameter(torch.tensor([math.log(math.expm1(lam_init)), 0.0]))
+
         if self.args.pretrained_recon is not None:
             self.recon_model = self.load_recon_model(self.recon_model)
+
+    def dc_lambda_value(self, acc_factor):
+        return F.softplus(self.dc_lambda[0] + self.dc_lambda[1] * math.log(float(acc_factor) / 30.0))
 
     def load_recon_model(self, recon_model):
         try:
@@ -1615,7 +1667,19 @@ class restormer_mri(nn.Module):
             x = skip + x
             if mask is not None:
                 with torch.autocast("cuda", torch.bfloat16, enabled=False):
-                    x = self.soft_dc(x.float(), ref_image, mask, mask_type=mask_type)  # (B,C,H,W,2)
+                    if self.dc_mode == "cg":
+                        sens = sensitivity_maps.float()
+                        combined = cg_data_consistency(
+                            sensitivity_map_reduce(x.float(), sens),
+                            ref_image.float(),
+                            mask,
+                            sens,
+                            self.dc_lambda_value(acc_factor),
+                            self.dc_cg_iterations,
+                        )
+                        x = sensitivity_map_expand(combined, sens)  # (B,C,H,W,2)
+                    else:
+                        x = self.soft_dc(x.float(), ref_image, mask, mask_type=mask_type)  # (B,C,H,W,2)
         else:
             if mask is not None:
                 with torch.autocast("cuda", torch.bfloat16, enabled=False):

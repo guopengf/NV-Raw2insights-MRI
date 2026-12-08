@@ -395,6 +395,7 @@ def validate_phase3_config(config) -> None:
             "validation",
             "checkpoint_selection",
             "inference",
+            "data_consistency",
         },
     )
 

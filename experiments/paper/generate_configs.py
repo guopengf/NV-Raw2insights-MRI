@@ -68,6 +68,13 @@ def configuration(name, manifest, tree):
                 p["loss"][key]["enabled"] = False
     elif name == "ours_full_final_dataset":
         cfg["paper"]["smoke_steps"] = 2
+    elif name == "ours_cg_finetune":
+        # The trained full model, fine-tuned with a conjugate-gradient data-consistency solve in every cascade.
+        cfg["paper"].update(smoke_steps=2, initialization="pretrained", dc_lambda_lr=1e-3,
+                            pretrained="outputs/paper/ours_full_final_dataset/train/latest.pt")
+        cfg["num_epochs"] = 100
+        p["data_consistency"] = {"mode": "cg", "iterations": 10, "lambda_init": 0.05}
+        p["loss"]["flow_loss_ramp"]["enabled"] = False  # the starting weights already passed the ramp
     return cfg
 
 
@@ -119,7 +126,7 @@ def main():
         if sha256(source) != sha256(destination):
             raise RuntimeError(f"Input snapshot checksum mismatch: {source}")
     generated = []
-    for name in [*(f"ablation_A{i}" for i in range(5)), "ours_full_final_dataset"]:
+    for name in [*(f"ablation_A{i}" for i in range(5)), "ours_cg_finetune", "ours_full_final_dataset"]:
         cfg = configuration(name, manifest, tree)
         path = guard.json(ROOT / "configs/paper" / f"{name}.json", cfg)
         generated.append((name, path, cfg))

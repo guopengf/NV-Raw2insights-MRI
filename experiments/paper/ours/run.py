@@ -33,7 +33,9 @@ class Ours:
         # (matching shapes, optimizer and epoch reset). A resumed run overwrites them with its own checkpoint.
         if cfg["paper"].get("pretrained"):
             from utils import load_shape_compatible_state_dict
-            state = torch.load(cfg["paper"]["pretrained"], map_location="cpu", weights_only=False)["net_state_dict"]
+            state = torch.load(cfg["paper"]["pretrained"], map_location="cpu", weights_only=False)
+            # scripts/train.py checkpoints keep the weights under "net_state_dict", this package's runs under "model".
+            state = state["net_state_dict"] if "net_state_dict" in state else state["model"]
             # The public 2D checkpoint (used by A0) names tensors "cascades.*"; this model nests them under recon_model.
             state = {k if k.startswith("recon_model.") else "recon_model." + k.removeprefix("module."): v for k, v in state.items()}
             loaded, initial, skipped, unused, inflated = load_shape_compatible_state_dict(self.model, state)
@@ -41,7 +43,14 @@ class Ours:
                                "tensors_left_at_init": len(initial), "shape_skipped": len(skipped), "checkpoint_unused": len(unused)}
             if not loaded:
                 raise ValueError(f"Pretrained checkpoint matches no model tensor: {cfg['paper']['pretrained']}")
-        self.optimizer = torch.optim.AdamW((p for p in self.model.parameters() if p.requires_grad), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
+        # CG data-consistency weights (phase3.data_consistency.mode = "cg") learn at their own rate, without decay.
+        cascades = [m for m in self.model.modules() if hasattr(m, "dc_mode")]
+        self.dc_lambdas = {i + 1: m for i, m in enumerate(cascades) if hasattr(m, "dc_lambda")}  # by cascade number
+        lam = {id(m.dc_lambda) for m in self.dc_lambdas.values()}
+        groups = [{"params": [p for p in self.model.parameters() if p.requires_grad and id(p) not in lam]}]
+        if lam:
+            groups.append({"params": [m.dc_lambda for m in self.dc_lambdas.values()], "lr": cfg["paper"]["dc_lambda_lr"], "weight_decay": 0.0})
+        self.optimizer = torch.optim.AdamW(groups, lr=cfg["lr"], weight_decay=cfg["weight_decay"])
         def lr_factor(epoch):
             warmup = int(cfg["warmup_epochs"])
             if epoch < warmup:
@@ -101,6 +110,8 @@ class Ours:
             total = total + joint
             components.update({f"joint_{k}": v.detach() for k, v in values.items()})
             components["joint_weighted"], components["flow_ramp"] = joint.detach(), ramp
+        for i, m in self.dc_lambdas.items():
+            components[f"dc_lambda_{i}"] = m.dc_lambda_value(batch["acceleration"][0]).detach()
         return total, combined, components
 
 

@@ -38,6 +38,48 @@ def test_wandb_is_off_by_default_and_resumed_segments_continue_one_run(tmp_path,
     assert ids[0] == ids[1] == (tmp_path / "wandb_run_id").read_text()
 
 
+def test_cg_data_consistency_recovers_a_sampled_image_and_trains_its_weight():
+    import sys
+    from .common.safety import ROOT
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from models.restormer.restormer import cg_data_consistency
+    from monai.data.fft_utils import fftn_centered, ifftn_centered
+    from utils import sensitivity_map_expand, sensitivity_map_reduce
+
+    torch.manual_seed(2026)
+    sens = torch.randn(2, 4, 12, 10, 2, dtype=torch.float64)
+    sens = sens / sens.square().sum(dim=(1, 4), keepdim=True).sqrt()  # unit root-sum-of-squares, as the case cache has
+    truth = torch.randn(2, 1, 12, 10, 2, dtype=torch.float64)
+    mask = (torch.rand(2, 1, 12, 10, 1) > 0.5).expand(2, 4, 12, 10, 2)  # half of k-space, 4 coils: well determined
+    measured = ifftn_centered(fftn_centered(sensitivity_map_expand(truth, sens), spatial_dims=2) * mask, spatial_dims=2)
+    start = torch.zeros_like(truth)
+    solved = cg_data_consistency(start, measured, mask, sens, 1e-9, 120)
+    assert (solved - truth).norm() / truth.norm() < 1e-4
+    # a very large weight keeps the network estimate; one iteration already moves towards the data
+    kept = cg_data_consistency(truth + 1, measured, mask, sens, 1e9, 5)
+    torch.testing.assert_close(kept, truth + 1, rtol=1e-6, atol=1e-6)
+    error = lambda n: float((cg_data_consistency(start, measured, mask, sens, 1e-3, n) - truth).norm())
+    assert error(8) < error(1) < float(truth.norm())
+    # gradients reach both the weight and the network estimate
+    lam, estimate = torch.tensor(0.05, dtype=torch.float64, requires_grad=True), (truth + 0.3).requires_grad_()
+    (cg_data_consistency(estimate, measured, mask, sens, lam, 6) - truth).square().sum().backward()
+    assert torch.isfinite(lam.grad) and lam.grad != 0 and torch.isfinite(estimate.grad).all() and estimate.grad.abs().sum() > 0
+
+
+def test_cg_finetune_config_only_changes_data_consistency_start_and_schedule():
+    base, tuned = configuration("ours_full_final_dataset", None, None), configuration("ours_cg_finetune", None, None)
+    assert tuned["phase3"].pop("data_consistency") == {"mode": "cg", "iterations": 10, "lambda_init": 0.05}
+    assert tuned["paper"].pop("dc_lambda_lr") == 1e-3 and tuned["paper"].pop("pretrained").endswith("ours_full_final_dataset/train/latest.pt")
+    assert tuned["num_epochs"] == 100 and not tuned["phase3"]["loss"]["flow_loss_ramp"]["enabled"]
+    for cfg in (base, tuned):
+        cfg["phase3"]["loss"]["flow_loss_ramp"].pop("enabled")
+        for key in ("num_epochs", "exp"):
+            cfg.pop(key)
+        for key in ("name", "output_dir", "initialization"):
+            cfg["paper"].pop(key)
+    assert base == tuned
+
+
 def test_sense_forward_and_adjoint_match_for_odd_native_zy_sizes():
     torch.manual_seed(2026)
     x = torch.randn(1, 4, 5, 3, 7, 9, dtype=torch.complex64)
