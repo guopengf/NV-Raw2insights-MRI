@@ -34,6 +34,23 @@ def parser():
     return p
 
 
+def tracker(cfg, output, guard):
+    """Weights & Biases run of the main rank, or None. Off unless WANDB_MODE is online or offline.
+    One run per output directory: its id is kept there, so every resumed segment continues the same curves."""
+    if os.environ.get("WANDB_MODE", "disabled") not in ("online", "offline"):
+        return None
+    try:
+        import wandb
+        id_file = guard.check(output / "wandb_run_id")
+        if not id_file.exists():
+            id_file.write_text(wandb.util.generate_id())
+        return wandb.init(project=os.environ.get("WANDB_PROJECT", "SDUM"), name=cfg["paper"]["name"],
+                          id=id_file.read_text().strip(), resume="allow", config=cfg, dir=str(output))
+    except Exception as exc:  # monitoring must never stop a training segment
+        print(f"WANDB_OFF {type(exc).__name__}: {exc}", flush=True)
+        return None
+
+
 def execute(args, factory):
     cfg = json.loads(args.config.read_text())
     # Under torchrun every rank runs this loop on its own share of cases and applies the rank-averaged gradient.
@@ -168,6 +185,7 @@ def execute(args, factory):
         # Case boundaries are safe resume points only when no accumulated gradient spans them.
         mid_epoch = not args.smoke and loader.batches_per_case % accumulation == 0
         last_save, interrupted = time.time(), False
+        run = tracker(cfg, output, guard) if main and not args.smoke else None
 
         def snapshot(completed_epoch, cases_done):
             return {"model": model.state_dict(), "optimizer": optimizer.state_dict(),
@@ -257,6 +275,13 @@ def execute(args, factory):
                         if not args.smoke:
                             report["steps"] = report["steps"][-10:]
                         print(json.dumps(record), flush=True)
+                        if run is not None:
+                            try:
+                                run.log({"train/loss": record["loss"], "train/gradient_norm": record["gradient_norm"],
+                                         "train/learning_rate": record["learning_rate"], "epoch": epoch,
+                                         **{f"train/{k}": v for k, v in record["components"].items()}}, step=step)
+                            except Exception as exc:
+                                print(f"WANDB_LOG_FAILED {type(exc).__name__}: {exc}", flush=True)
                     pending, accumulated_loss = 0, 0.0
                     step += 1
                     if args.smoke:

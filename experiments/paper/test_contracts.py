@@ -23,6 +23,21 @@ def test_protected_symlink_output_is_rejected(tmp_path):
     assert not (raw / "new_cache.npy").exists()
 
 
+def test_wandb_is_off_by_default_and_resumed_segments_continue_one_run(tmp_path, monkeypatch):
+    from .common.execution import tracker
+    cfg = {"paper": {"name": "tracker_test"}}
+    monkeypatch.delenv("WANDB_MODE", raising=False)
+    assert tracker(cfg, tmp_path, OutputGuard()) is None and not (tmp_path / "wandb_run_id").exists()
+    monkeypatch.setenv("WANDB_MODE", "offline")
+    ids = []
+    for _ in range(2):
+        run = tracker(cfg, tmp_path, OutputGuard())
+        ids.append(run.id)
+        run.log({"train/loss": 1.0}, step=3)
+        run.finish()
+    assert ids[0] == ids[1] == (tmp_path / "wandb_run_id").read_text()
+
+
 def test_sense_forward_and_adjoint_match_for_odd_native_zy_sizes():
     torch.manual_seed(2026)
     x = torch.randn(1, 4, 5, 3, 7, 9, dtype=torch.complex64)
