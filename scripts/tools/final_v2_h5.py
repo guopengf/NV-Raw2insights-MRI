@@ -24,7 +24,8 @@ import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-MANIFEST = REPO_ROOT / "experiments/paper/inputs/final_dataset_manifest.csv"
+# FV2_MANIFEST / FV2_SOURCE_ROOT: convert a re-issued dataset (e.g. the 2026-12 coil-map fix) into its own store.
+MANIFEST = Path(os.environ.get("FV2_MANIFEST") or REPO_ROOT / "experiments/paper/inputs/final_dataset_manifest.csv")
 REQUIRED = ("kdata_full.mat", "coilmap.mat", "segmask.mat", "params.csv")
 SCHEMA = "raw2insights.4dflow.windowed_hdf5"
 SCHEMA_VERSION = 2
@@ -350,7 +351,8 @@ def cmd_finalize(args):
         sys.exit(1)
     index = {"schema": SCHEMA, "schema_version": SCHEMA_VERSION, "storage_profile": PROFILE,
              "fully_sampled_only": True, "dataset_group": "train", "num_cases": len(entries),
-             "manifest_sha256": manifest_sha256(), "source_root": "fudan/data_v2", "cases": entries}
+             "manifest_sha256": manifest_sha256(), "source_root": os.environ.get("FV2_SOURCE_ROOT", "fudan/data_v2"),
+             "cases": entries}
     write_json(Path(args.out_root) / "index.json", index)
     write_json(Path(args.out_root) / "_RECEIPT.json", {
         "complete": True, "num_cases": len(entries), "total_bytes": sum(e["store_bytes"] for e in entries),
