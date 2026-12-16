@@ -1,0 +1,43 @@
+{
+  "mode": "ablation",
+  "profile": "quick",
+  "order": [
+    "B8F",
+    "B8",
+    "B5",
+    "E0",
+    "B0"
+  ],
+  "role_counts": {
+    "dev": 5,
+    "train": 18
+  },
+  "roles_sha256": "9bc47ca700644d0eff81364e90fef60f131e7a2e8572ffc36fc9215918fdf35c",
+  "workers": 3,
+  "training": {
+    "epochs": 10,
+    "log_every": 3,
+    "vel_warmup_start": 2,
+    "vel_warmup_epochs": 3,
+    "ang_warmup_start": 5,
+    "ang_warmup_epochs": 3
+  },
+  "data": {
+    "x_slices": 8,
+    "frames": 6,
+    "train_windows": 1,
+    "dev_windows": 1,
+    "dev_rates": [
+      10,
+      30,
+      50
+    ],
+    "dev_method": "gaussian"
+  },
+  "quick": {
+    "denominator": 30,
+    "dev_fraction": 0.2,
+    "train_per_organ": 8,
+    "dev_per_organ": 2
+  }
+}

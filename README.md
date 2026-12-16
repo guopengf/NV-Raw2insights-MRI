@@ -1,3 +1,31 @@
+# 4D Flow MRI · 冻结 FlowMoDL 的 B8F 与 F3
+
+本分支基于 `haosen/baselin_ablation` 的 `877bc66`，合入 [4DFlow_improvement](https://github.com/Haosen-Zhang/4DFlow_improvement/tree/995871d) 的模型、配置和实验脚本。原九组实验的入口保留在 [experiments/paper](experiments/paper/README.md)。
+
+**全量训练使用 [scripts/train_b8f_f3_full.sh](scripts/train_b8f_f3_full.sh)**。第一阶段冻结原版 FlowMoDL，训练 B8F 的 32 个速度感知 CG 系数。第二阶段冻结 B8F，训练 F3 的 4,448 个残差头参数。每阶段 10 轮，覆盖全部 694 个原 Train 扫描，每轮 5,552 个窗口。单进程单卡。训练时逐例逐轮从 Gaussian、PR4D、pseudo、UIH 选择一种掩码，目标加速倍率在 10 到 50 间连续均匀采样。模型、配置、断点与小样本对照见 [完整说明](docs/Frozen_F123.md)。
+
+首次使用可按 [集群环境说明](experiments/paper/CLUSTER_TRAINING.md) 安装 Python 3.12、PyTorch 和 torchvision。克隆时选当前分支，用下列命令获取固定版本的作者代码和依赖。若已准备好环境和子模块，直接使用对应 Python 即可。
+
+```bash
+git clone --branch 4DFlow_improvement --single-branch git@github.com:guopengf/NV-Raw2insights-MRI.git
+cd NV-Raw2insights-MRI
+python -m experiments.paper.bootstrap --fetch-authors --install-deps
+export PYTHON="$PWD/experiments/paper/.venv/bin/python"
+export FLOW_TEACHER=/path/to/flowmodl_epoch0050.pt
+export FLOW_MAPPING=/path/to/source_mapping.csv
+export FLOW_OUTPUT="$PWD/outputs"
+export CUDA_VISIBLE_DEVICES=0
+
+bash scripts/train_b8f_f3_full.sh --name frozen_pair --plan
+bash scripts/train_b8f_f3_full.sh --name frozen_pair
+```
+
+默认使用仓库已有的 `experiments/paper/inputs/final_dataset_manifest.csv`。清单外置可设 `FLOW_MANIFEST`。平铺目录可用 `FLOW_DATA_ROOT` 代替 `FLOW_MAPPING`，原始路径已挂载时两者都可不设。权重、映射和病例文件由训练环境提供。输出目录与数据目录分开。
+
+`--plan` 检查清单和训练预算，不会开始训练或逐例验证 MRI 文件。中断后用同一命令加 `--resume`。独立推理加载 `$FLOW_OUTPUT/full/frozen_pair_f3/F3.pt`。原版参照使用未改动的教师权重，B8F 对照保存在第一阶段。
+
+---
+
 <!-- # NV-Raw2Insights-MRI
 
 [![License](https://img.shields.io/badge/Code-Apache%202.0-blue.svg)](LICENSE)

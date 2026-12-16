@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "seed": 2026,
+  "models": {
+    "F1": {
+      "kernel": "grid",
+      "support": "fixed"
+    },
+    "F2": {
+      "kernel": "coord",
+      "support": "fixed"
+    },
+    "F3": {
+      "kernel": "coord",
+      "support": "nearest"
+    }
+  },
+  "nearest": {
+    "k": 4,
+    "max_lag": 2,
+    "reference_grid": [
+      20,
+      64,
+      128
+    ]
+  },
+  "points_per_step": 4096,
+  "low_radius": 0.35,
+  "loss": {
+    "complex": 0.5,
+    "encoding_difference": 0.5
+  },
+  "optimizer": {
+    "lr": 0.0005,
+    "eta_min": 0.000001,
+    "weight_decay": 0.01,
+    "clip": 1
+  },
+  "quick_epochs": 10,
+  "full_epochs": 10,
+  "chunk": 16384,
+  "decision": {
+    "reference": "velocity",
+    "matched_control": "grid",
+    "primary": "corrected timeline RelErr on Gaussian",
+    "required": [
+      "lower mean RelErr for both mask families",
+      "lower mean Gaussian Gdiff error than uncorrected prior",
+      "no higher mean peak error for either mask",
+      "no higher mean angle error for either mask",
+      "Gaussian advantage stays positive leaving out any one scan"
+    ],
+    "fallback": "velocity"
+  }
+}

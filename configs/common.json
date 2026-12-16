@@ -1,0 +1,110 @@
+{
+  "seed": 2026,
+  "experiments": {
+    "E0": [
+      false,
+      false,
+      false
+    ],
+    "B0": [
+      false,
+      false,
+      true
+    ],
+    "B5": [
+      false,
+      true,
+      true
+    ],
+    "B8": "B8",
+    "B8F": "B8F",
+    "E5": [
+      true,
+      true,
+      true
+    ],
+    "E3": [
+      true,
+      true,
+      false
+    ],
+    "E5_noB": [
+      true,
+      false,
+      true
+    ],
+    "E2": [
+      false,
+      true,
+      false
+    ],
+    "E1": [
+      true,
+      false,
+      false
+    ],
+    "B7": "B7",
+    "B2g": "B2g"
+  },
+  "data": {
+    "organs": [
+      "Aorta",
+      "PortalVein",
+      "Carotid",
+      "Cerebrovascular",
+      "RenalArtery"
+    ]
+  },
+  "model": {
+    "cg_steps": 30,
+    "amp_bf16": true,
+    "activation_checkpointing": true
+  },
+  "training": {
+    "lr": 0.0005,
+    "eta_min": 1e-05,
+    "weight_decay": 0.01,
+    "clip_grad_norm": 1,
+    "tau_multiplier": 0.0001,
+    "cut_weight": 0.03
+  },
+  "online_undersampling": {
+    "enabled": true,
+    "suite_path": "experiments/paper/final_mask_suite_20261118/code/mask_suite.py",
+    "methods": [
+      "gaussian",
+      "pr4d",
+      "pseudo",
+      "uih"
+    ],
+    "rate_mode": "continuous",
+    "rate_range": [
+      10,
+      50
+    ],
+    "acs_zy": [
+      3,
+      3
+    ],
+    "pseudo_profile": "aorta_c001_R10",
+    "cache_cases": 1024
+  },
+  "parameters": {
+    "E0": 1289232,
+    "B0": 1289232,
+    "B5": 1289256,
+    "B8": 1289256,
+    "B8F": 1289264,
+    "E1": 1376792,
+    "E2": 1289256,
+    "E3": 1376816,
+    "E5": 1376816,
+    "E5_noB": 1376792,
+    "B7": 1289256,
+    "B2g": 1289232
+  },
+  "train_inventory": {
+    "count": 694,
+    "sha256": "88f788108e401bfa52eee9894cb9a0306dd764ce1b275f4a7d8388b784251064"
+  }
+}

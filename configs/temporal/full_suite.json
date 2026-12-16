@@ -1,0 +1,43 @@
+{
+  "model": "joint",
+  "ablations": [
+    "continue",
+    "cut",
+    "velocity_only",
+    "phase",
+    "metric",
+    "velocity",
+    "discrete",
+    "index",
+    "index_T",
+    "inr",
+    "cycle_local",
+    "cycle",
+    "cycle_index",
+    "cycle_inr",
+    "joint"
+  ],
+  "comparisons": [
+    ["continued training", "frozen", "continue"],
+    ["CUT loss with scalar CG", "continue", "cut"],
+    ["velocity CG without CUT", "continue", "velocity_only"],
+    ["CUT loss with velocity CG", "velocity_only", "velocity"],
+    ["B5 phase projection", "cut", "phase"],
+    ["B8 velocity metric", "phase", "metric"],
+    ["B8F flow attention", "metric", "velocity"],
+    ["D discrete", "velocity", "discrete"],
+    ["D time coordinate vs index", "index", "inr"],
+    ["D original T", "index", "index_T"],
+    ["D continuous vs discrete", "discrete", "inr"],
+    ["D time coordinate vs index and T", "index_T", "inr"],
+    ["E local features", "velocity", "cycle_local"],
+    ["E extra frames", "cycle_local", "cycle"],
+    ["E time coordinate vs index", "cycle_index", "cycle_inr"],
+    ["E continuous vs discrete", "cycle", "cycle_inr"],
+    ["E given D", "inr", "joint"],
+    ["D given E", "cycle_inr", "joint"],
+    ["D and E", "velocity", "joint"],
+    ["full model vs matched FlowMoDL", "continue", "joint"],
+    ["full model vs frozen FlowMoDL", "frozen", "joint"]
+  ]
+}
