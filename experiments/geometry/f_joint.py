@@ -1,4 +1,5 @@
 """One pretrained, jointly optimized velocity-aware FlowMoDL with a measured-neighbor head."""
+from contextlib import nullcontext
 from functools import partial
 import json
 import os
@@ -20,15 +21,18 @@ from transfer import construct
 from windows import GUARD, atomic_save, sha256
 from workflow import compute_device, freeze, parser, provenance
 
+from experiments.paper.common import distributed
+
 NAME = "B8F_F3"
+WORLD, RANK, LOCAL_RANK = distributed.environment()  # (1, 0, 0) unless started by torchrun
 RECIPE = CONFIG / "joint_f3.json"
 
 
 class JointReader(FullReader):
     """Stream complete Train windows, keeping scan geometry with each sample."""
 
-    def __init__(self, cfg, device, metadata):
-        super().__init__(cfg, device)
+    def __init__(self, cfg, device, metadata, world=1, rank=0):
+        super().__init__(cfg, device, world, rank)
         self.metadata = metadata
 
     def train_batches(self, group, seed, epoch, skip, use_cut):
@@ -98,7 +102,7 @@ def joint_step(net, batch, criterion, t, epoch, step, use_cut):
     target = flat(batch["full"])[ids] - prior
     residual, _, _ = residual_loss(target, delta, w, net.design)
     total = supervised + t["residual_weight"] * residual
-    if step == 0 or (step + 1) % t["log_every"] == 0:
+    if RANK == 0 and (step == 0 or (step + 1) % t["log_every"] == 0):
         print(f"R={batch['R']:.3f} {batch['method']} recon+CUT={supervised.item():.6f} "
               f"F3_aux={residual.item():.6f}", flush=True)
     return total, parts
@@ -150,14 +154,16 @@ def export(path, cfg, sig):
     atomic_save(bundle, path / "F3.pt")
 
 
-def train_one(cfg, root, groups, device, reader, sig, *, teacher=None, resume=False, pause_step=None):
+def train_one(cfg, root, groups, device, reader, sig, *, teacher=None, resume=False, pause_step=None,
+              world=1, rank=0):
     path = GUARD.directory(root / NAME)
-    with locked(path):
+    # Under torchrun rank 0 owns the run directory: it alone holds the lock and writes files.
+    with locked(path) if rank == 0 else nullcontext():
         if (path / "last.pt").exists() != resume:
             raise ValueError("Use --resume with an existing last.pt or choose a new --name")
         run(root, cfg, groups, NAME, device, reader, sig, pause_step=pause_step,
-            factory=partial(build, teacher=teacher), loss_step=joint_step)
-        if (path / "done.json").is_file():
+            factory=partial(build, teacher=teacher), loss_step=joint_step, world=world, rank=rank)
+        if rank == 0 and (path / "done.json").is_file():
             export(path, cfg, sig)
             print("Inference checkpoint", path / "F3.pt", flush=True)
 
@@ -183,16 +189,23 @@ def main():
     cfg, _, root, pairs = setup(args)
     configure(cfg, recipe)
     updates = full_budget(cfg, pairs)
+    if WORLD > 1:
+        # One update averages the gradient of WORLD windows, one per GPU; each GPU reads ceil(cases / WORLD) cases.
+        if args.plan or args.check_inputs:
+            p.error("Run --plan and --check-inputs as a single process")
+        updates = -(-len(pairs) // WORLD) * cfg["data"]["samples_per_case"]
     t = cfg["training"]
     total = t["epochs"] * updates
     if args.pause_step is not None and not 1 <= args.pause_step <= total:
         p.error("--pause-step must be within the total update budget")
-    print(f"ONE joint model | {len(pairs)} Train x {cfg['data']['samples_per_case']} windows "
-          f"= {updates} steps/epoch x {t['epochs']} epochs = {total} updates | "
-          f"T={cfg['data']['frames']} X={cfg['data']['x_slices']}")
-    print(f"FlowMoDL (unfrozen) lr={t['lr']} | velocity CG + nearest residual lr={t['new_lr']} "
-          "| gaussian, pr4d, pseudo, uih | continuous R in [10,50]")
-    print("Run directory", root / NAME)
+    if RANK == 0:
+        shared = f" on {WORLD} GPUs ({WORLD} windows per update)" if WORLD > 1 else ""
+        print(f"ONE joint model | {len(pairs)} Train x {cfg['data']['samples_per_case']} windows "
+              f"= {updates} steps/epoch x {t['epochs']} epochs = {total} updates{shared} | "
+              f"T={cfg['data']['frames']} X={cfg['data']['x_slices']}")
+        print(f"FlowMoDL (unfrozen) lr={t['lr']} | velocity CG + nearest residual lr={t['new_lr']} "
+              "| gaussian, pr4d, pseudo, uih | continuous R in [10,50]")
+        print("Run directory", root / NAME, "| HDF5 store", os.getenv("FLOW_H5_ROOT") or "off (raw .mat)", flush=True)
     if args.plan:
         print("Trainable parameters", build(cfg, NAME, torch.device("cpu"), False)[2])
         return
@@ -205,8 +218,14 @@ def main():
         print("Verified original FlowMoDL and Train file presence + geometry", len(metadata))
         return
 
-    device = compute_device(args.device)
+    if WORLD > 1:
+        device = torch.device("cuda", LOCAL_RANK)
+        distributed.initialize(WORLD, RANK, LOCAL_RANK)
+    else:
+        device = compute_device(args.device)
     spec = provenance(cfg, args)
+    if WORLD > 1:
+        spec["world"] = WORLD  # the update budget depends on it; a resume with another GPU count is refused
     if args.resume:
         if not (root / NAME / "last.pt").is_file():
             p.error("No joint-model checkpoint for --resume")
@@ -220,10 +239,17 @@ def main():
     sources += [here.parent / "temporal" / n for n in ("observations.py", "transfer.py", "setup_run.py")]
     sources += [here.parents[1] / "scripts" / "temporal_full.py"]
     spec.update(teacher_sha256=expected, joint_sources={p.name: sha256(p) for p in sources})
-    sig = freeze(root, spec)
-    reader = JointReader(cfg, device, metadata)
+    if RANK == 0:
+        sig = freeze(root, spec)
+    if WORLD > 1:
+        torch.distributed.barrier()  # run.json is written (or verified) by rank 0 before the others read it
+        if RANK:
+            if json.loads((root / "run.json").read_text()) != json.loads(json.dumps(spec)):
+                raise RuntimeError("Ranks disagree on code, config, cohort or inputs")
+            sig = {"run": sha256(root / "run.json")}
+    reader = JointReader(cfg, device, metadata, WORLD, RANK)
     train_one(cfg, root, groups, device, reader, sig, teacher=args.teacher,
-              resume=args.resume, pause_step=args.pause_step)
+              resume=args.resume, pause_step=args.pause_step, world=WORLD, rank=RANK)
 
 
 if __name__ == "__main__":

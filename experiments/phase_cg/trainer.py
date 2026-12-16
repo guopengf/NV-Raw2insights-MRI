@@ -16,6 +16,8 @@ from report import METRICS, aggregate, write_csv
 from velocity_cg import VelocityUnroll
 from windows import GUARD, atomic_save, make_batch, read_window, sha256
 
+from experiments.paper.common import distributed
+
 
 @contextmanager
 def locked(root):
@@ -140,7 +142,14 @@ def supervised_step(net, batch, criterion, training, epoch, step, use_cut):
 
 
 def run(root, cfg, groups, name, device, reader, sig, pause_step=None, *,
-        factory=None, validate=evaluate, loss_step=supervised_step):
+        factory=None, validate=evaluate, loss_step=supervised_step, world=1, rank=0):
+    """world > 1 (torchrun): every rank holds the same weights and reads its own share of the cases; one update
+    applies the gradient averaged over the ranks' windows. Rank 0 alone writes files. FLOW_DEADLINE (unix
+    seconds) saves and returns at the next checkpoint once it has passed, so a time-limited job ends cleanly."""
+    main = rank == 0
+    deadline = float(os.getenv("FLOW_DEADLINE") or 0)
+    if world > 1 and (groups.get("dev") or groups.get("monitor")):
+        raise ValueError("Multi-GPU training covers the full Train run without dev or monitor groups")
     path = GUARD.directory(root / name)
     if (path / "done.json").exists():
         done = json.loads((path / "done.json").read_text())
@@ -150,6 +159,8 @@ def run(root, cfg, groups, name, device, reader, sig, pause_step=None, *,
         return
 
     def status(state, **kwargs):
+        if not main:
+            return
         GUARD.json(
             path / "status.json",
             dict(
@@ -214,17 +225,26 @@ def run(root, cfg, groups, name, device, reader, sig, pause_step=None, *,
         step, partial, elapsed = saved["step"], saved["partial"], saved["elapsed"]
         best, best_epoch = saved["best"], saved["best_epoch"]
         del saved
-    updates = len(groups["train"]) * cfg["data"].get("samples_per_case", 1)
+    # Each rank reads ceil(cases / world) cases per epoch (the shared order is padded from its head).
+    updates = -(-len(groups["train"]) // world) * cfg["data"].get("samples_per_case", 1)
     if step != (start - 1) * updates + len(partial) or not (
         0 <= len(partial) <= updates
     ):
         raise ValueError("Invalid optimizer position")
-    print(
-        f"{name} GPU={os.getenv('FLOW_GPU')} trainable={count:,} cascades=8 CG={net.steps} bf16={model_cfg['amp_bf16']} cut={use_cut} step={step}"
-    )
+    if world > 1:
+        distributed.all_ranks_equal([step, len(partial), *distributed.fingerprint(net)], "start point or weights")
+    if main:
+        print(
+            f"{name} GPU={os.getenv('FLOW_GPU')} trainable={count:,} cascades=8 CG={net.steps} bf16={model_cfg['amp_bf16']} cut={use_cut} step={step}"
+            + (f" ranks={world} updates/epoch={updates}" if world > 1 else ""), flush=True
+        )
     status("loading", step=step)
 
     def save(completed, partial, elapsed, summary=None):
+        if world > 1:
+            distributed.all_ranks_equal(distributed.fingerprint(net), "weights")
+        if not main:
+            return
         atomic_save(
             dict(
                 **initial,
@@ -264,6 +284,12 @@ def run(root, cfg, groups, name, device, reader, sig, pause_step=None, *,
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"Nonfinite loss at {epoch} {step} {key}")
             loss.backward()
+            distributed.sync_gradients(trainable, world)
+            if world > 1:
+                # Log and checkpoint the mean over the ranks' windows; every rank keeps the same list.
+                loss = loss.detach().float()
+                torch.distributed.all_reduce(loss)
+                loss = loss / world
             norm = torch.nn.utils.clip_grad_norm_(
                 trainable, t["clip_grad_norm"], error_if_nonfinite=True
             )
@@ -277,10 +303,11 @@ def run(root, cfg, groups, name, device, reader, sig, pause_step=None, *,
             losses.append(loss.item())
             i = len(losses)
             del loss, parts, batch
-            if i <= 3 or i % t["log_every"] == 0 or i == updates:
+            if main and (i <= 3 or i % t["log_every"] == 0 or i == updates):
                 seconds = time.monotonic() - clock
                 print(
-                    f"{name} epoch={epoch} {i}/{updates} step={step} loss={losses[-1]:.6f} grad_norm={norm.item():.5f} peak={peak():.3f} GiB elapsed={seconds:.1f}s"
+                    f"{name} epoch={epoch} {i}/{updates} step={step} loss={losses[-1]:.6f} grad_norm={norm.item():.5f} peak={peak():.3f} GiB elapsed={seconds:.1f}s",
+                    flush=True,
                 )
                 status(
                     "training",
@@ -293,6 +320,14 @@ def run(root, cfg, groups, name, device, reader, sig, pause_step=None, *,
                 )
             if i % 25 == 0 or i == updates or step == pause_step or step == 1:
                 save(epoch - 1, losses, time.monotonic() - clock)
+                # Decided together at a checkpoint that was just written; an epoch end finishes its bookkeeping.
+                late = bool(deadline) and time.time() > deadline and i != updates
+                if world > 1:
+                    late, = distributed.any_rank(late)
+                if late:
+                    if main:
+                        print(f"{name} DEADLINE_STOP epoch={epoch} {i}/{updates} step={step}", flush=True)
+                    return
             if step == pause_step:
                 return
         if len(losses) != updates:
@@ -305,6 +340,11 @@ def run(root, cfg, groups, name, device, reader, sig, pause_step=None, *,
             status("validating", epoch=epoch, step=step)
             rows = validate(net, reader, groups["dev"], "dev")
             summary = aggregate(rows)
+        if not main:
+            # Keep the collective weight check of the epoch-end save in step with rank 0.
+            partial, elapsed = [], 0.0
+            save(epoch, partial, elapsed)
+            continue
         hist = dict(
             epoch=epoch,
             lr=lr,
@@ -314,7 +354,7 @@ def run(root, cfg, groups, name, device, reader, sig, pause_step=None, *,
             **summary,
         )
         if factory is not None:
-            hist.update(train_seconds=train_seconds, windows_per_second=updates / train_seconds)
+            hist.update(train_seconds=train_seconds, windows_per_second=updates * world / train_seconds)
         gains = (
             None
             if getattr(net, "flow_gain", None) is None
@@ -356,6 +396,8 @@ def run(root, cfg, groups, name, device, reader, sig, pause_step=None, *,
                 )
     if step != updates * t["epochs"]:
         raise ValueError("Incomplete updates")
+    if not main:
+        return
     if groups.get("monitor"):
         status("monitor", epoch=t["epochs"], step=step)
         monitor = validate(net, reader, groups["monitor"], "monitor")

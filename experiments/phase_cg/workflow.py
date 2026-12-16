@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 from model import FLOW, ROOT, VENDOR
 from trainer import locked
+from full_data import h5_store
 from windows import GUARD, INPUTS, sampler, sha256, shape_for
 
 from experiments.paper.common.manifest import read_manifest
@@ -169,6 +170,9 @@ def check_sources(cases):
                 raise FileNotFoundError(
                     f"Missing Train input for {c['case_id']}: {name}"
                 )
+        store = h5_store(c)
+        if store is not None and not store.is_file():
+            raise FileNotFoundError(f"Missing HDF5 store for {c['case_id']}: {store}")
 
 
 def provenance(cfg, args):
@@ -189,7 +193,10 @@ def provenance(cfg, args):
             "configs/loss/composite.yaml",
         )
     )
+    # Recorded only when set, so signatures of raw-file runs are unchanged.
+    h5 = {"h5_root": str(Path(os.environ["FLOW_H5_ROOT"]).resolve())} if os.getenv("FLOW_H5_ROOT") else {}
     return dict(
+        **h5,
         config=cfg,
         manifest=sha256(args.manifest),
         mapping=sha256(args.mapping) if args.mapping else None,
