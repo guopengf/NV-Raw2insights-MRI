@@ -113,5 +113,23 @@ class JointTraining(unittest.TestCase):
             torch.testing.assert_close(result[-1], actual, atol=0, rtol=0)
 
 
+    def test_checkpointing_rule_keeps_gradients(self):
+        """checkpoint_above only chooses where activation checkpointing is used; gradients stay the same."""
+        b, grads = self.b, []
+        y = b["inputs"][0]
+        size = y.size(2) * y.size(4) * y.size(5)
+        for limit, expected in ((0, True), (size - 1, True), (size, False)):
+            self.cfg["model"]["checkpoint_above"] = limit
+            net, _, _ = build(self.cfg, NAME, CPU, teacher=self.teacher)
+            self.assertEqual(net.train().base.recomputing(y), expected)
+            preds, _ = net(*b["inputs"], b["venc"], b["geometry"], step=0)
+            (preds[-1] - b["target"]).abs().mean().backward()
+            grads.append(torch.cat([p.grad.flatten() for p in net.parameters() if p.grad is not None]))
+            self.assertFalse(net.eval().base.recomputing(y))
+        self.assertGreater(grads[0].abs().sum().item(), 0)
+        torch.testing.assert_close(grads[0], grads[1], rtol=0, atol=0)
+        torch.testing.assert_close(grads[0], grads[2], rtol=1e-4, atol=1e-9)
+
+
 if __name__ == "__main__":
     unittest.main()

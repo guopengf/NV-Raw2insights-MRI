@@ -66,7 +66,7 @@ class JointFlow(nn.Module):
         y = torch.where(mask.bool(), y, 0.)
         f, adj = make_sense_ops(coils, decouple_readout=True)
         design = self.design
-        recompute = self.training and self.base.recompute
+        recompute = self.base.recomputing(y)
 
         def apply(op, *args):
             if recompute:
@@ -179,6 +179,9 @@ def main():
     p.add_argument("--epochs", type=int, default=recipe["epochs"])
     p.add_argument("--x-slices", type=int, default=recipe["x_slices"])
     p.add_argument("--fp32", action="store_true")
+    p.add_argument("--checkpoint-above", type=int, default=0, metavar="N",
+                   help="Skip activation checkpointing for windows of at most N = coils*z*y elements (faster, "
+                        "more memory, same gradients). 176000 fits 80 GB GPUs at T=6, X=8. Default: always checkpoint")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--pause-step", type=int, help="Save then stop at this absolute update")
     p.add_argument("--check-inputs", action="store_true",
@@ -188,6 +191,8 @@ def main():
         p.error("Run --check-inputs separately from --plan and --resume")
     cfg, _, root, pairs = setup(args)
     configure(cfg, recipe)
+    if args.checkpoint_above:
+        cfg["model"]["checkpoint_above"] = args.checkpoint_above
     updates = full_budget(cfg, pairs)
     if WORLD > 1:
         # One update averages the gradient of WORLD windows, one per GPU; each GPU reads ceil(cases / WORLD) cases.

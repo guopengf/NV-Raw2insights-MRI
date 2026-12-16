@@ -97,6 +97,7 @@ class JointUnroll(nn.Module):
         native.pop("_target_")
         self.steps = config["cg_steps"]
         self.recompute = config["activation_checkpointing"]
+        self.checkpoint_above = config.get("checkpoint_above", 0)
         native.update(use_amp=config["amp_bf16"], use_checkpointing=False, dc_iters=self.steps)
         # Always initialise the entire baseline before creating optional layers.
         self.base = FlowMoDL(**native)
@@ -104,6 +105,11 @@ class JointUnroll(nn.Module):
         assert k == 8 and len({id(s.denoiser) for s in self.base.cascades}) == 8
         self.rotations = nn.ModuleList(AngleUpdate() for _ in range(k)) if mixer else None
         self.logit = nn.Parameter(torch.zeros(k, 3)) if directional else None
+
+    def recomputing(self, y):
+        """Checkpointing recomputes every cascade in backward (about 1.5x the time) to save memory. Gradients
+        are the same either way, so it is only used for windows above checkpoint_above = coils * z * y."""
+        return self.training and self.recompute and y.size(2) * y.size(4) * y.size(5) > self.checkpoint_above
 
     def stage(self, k, x, ahy, mask, coils, rate):
         f, fh = make_sense_ops(coils, decouple_readout=True)
@@ -140,7 +146,7 @@ class JointUnroll(nn.Module):
         outputs = []
         for k in range(len(self.base.cascades)):
             args = (k, x, ahy, mask, coils, rate)
-            if self.training and self.recompute:
+            if self.recomputing(y):
                 x = checkpoint(self.stage, *args, use_reentrant=False, preserve_rng_state=False)
             else:
                 x = self.stage(*args)

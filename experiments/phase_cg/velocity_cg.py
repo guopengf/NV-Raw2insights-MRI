@@ -181,14 +181,14 @@ class VelocityUnroll(JointUnroll):
         v = relative_venc(venc, y)
         _, fh = make_sense_ops(coils, decouple_readout=True)
         x = ahy = fh(mask * y)
-        outputs = []
+        outputs, recompute = [], self.recomputing(y)
         for k, cascade in enumerate(self.base.cascades):
             if final_prior is not None and k == len(self.base.cascades) - 1:
                 z, aux = final_prior(cascade.denoiser, x, rate)
                 op, args = self.solve_prior, (k, z, ahy, mask, coils, rate, v)
             else:
                 op, args = self.stage, (k, x, ahy, mask, coils, rate, v, prior)
-            if self.training and self.recompute:
+            if recompute:
                 x = checkpoint(op, *args, use_reentrant=False, preserve_rng_state=False)
             else:
                 x = op(*args)
