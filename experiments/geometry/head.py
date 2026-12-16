@@ -85,7 +85,13 @@ class Queries:
         # Only measured q enter the support. No read of unmeasured y, even for padding.
         y,kp,kq=self.y[q],self.k[ids[row]],self.k[q]
         r=y-kq
-        norms=[v.abs().square().sum(-1).sqrt() for v in (y,kp,kq,r)]
+        # Zero residuals are valid. sqrt(0) would give an infinite derivative
+        # in joint training, even when the initial correction is exactly zero.
+        def norm(v):
+            power = v.abs().square().sum(-1)
+            zero = power == 0
+            return power.masked_fill(zero, 1.).sqrt().masked_fill(zero, 0.)
+        norms=[norm(v) for v in (y,kp,kq,r)]
         content=[torch.log1p(n) for n in norms]
         for a,b,i,j in [(kp,kq,1,2),(kp,r,1,3),(kq,r,2,3)]:
             corr=(a.conj()*b).sum(-1)/(norms[i]*norms[j]).clamp_min(1e-8)

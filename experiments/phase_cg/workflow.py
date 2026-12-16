@@ -45,7 +45,7 @@ def read_config(profile):
     return cfg
 
 
-def parser(description):
+def parser(description, *, variants=True):
     p = argparse.ArgumentParser(description=description)
     p.add_argument(
         "--manifest",
@@ -69,9 +69,10 @@ def parser(description):
         default="default",
         help="An isolated run name for a new seed or configuration",
     )
-    p.add_argument(
-        "--only", nargs="+", metavar="VARIANT", help="One or more independent variants"
-    )
+    if variants:
+        p.add_argument(
+            "--only", nargs="+", metavar="VARIANT", help="One or more independent variants"
+        )
     p.add_argument("--device", default="cuda:0")
     p.add_argument(
         "--plan",

@@ -135,7 +135,12 @@ def evaluate(net, reader, group, role):
     return rows
 
 
-def run(root, cfg, groups, name, device, reader, sig, pause_step=None, *, factory=None, validate=evaluate):
+def supervised_step(net, batch, criterion, training, epoch, step, use_cut):
+    return objective(forward(net, batch), batch, criterion, training, epoch, step, use_cut)
+
+
+def run(root, cfg, groups, name, device, reader, sig, pause_step=None, *,
+        factory=None, validate=evaluate, loss_step=supervised_step):
     path = GUARD.directory(root / name)
     if (path / "done.json").exists():
         done = json.loads((path / "done.json").read_text())
@@ -174,7 +179,9 @@ def run(root, cfg, groups, name, device, reader, sig, pause_step=None, *, factor
         raise ValueError("Frozen training requires fixed FlowMoDL weights and trainable additions")
     groups_lr = trainable
     if factory is not None and "new_lr" in t:
-        base_ids = {id(p) for p in net.base.parameters()}
+        # A wrapped velocity solver includes new coefficients outside FlowMoDL.
+        backbone = getattr(net, "backbone", net.base)
+        base_ids = {id(p) for p in backbone.parameters()}
         base = [p for p in trainable if id(p) in base_ids]
         added = [p for p in trainable if id(p) not in base_ids]
         groups_lr = [dict(params=base)] if base else []
@@ -253,8 +260,7 @@ def run(root, cfg, groups, name, device, reader, sig, pause_step=None, *, factor
             groups["train"], seed, epoch, len(losses), use_cut
         ):
             opt.zero_grad(set_to_none=True)
-            preds = forward(net, batch)
-            loss, parts = objective(preds, batch, criterion, t, epoch, step, use_cut)
+            loss, parts = loss_step(net, batch, criterion, t, epoch, step, use_cut)
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"Nonfinite loss at {epoch} {step} {key}")
             loss.backward()
@@ -270,7 +276,7 @@ def run(root, cfg, groups, name, device, reader, sig, pause_step=None, *, factor
             step += 1
             losses.append(loss.item())
             i = len(losses)
-            del preds, loss, parts, batch
+            del loss, parts, batch
             if i <= 3 or i % t["log_every"] == 0 or i == updates:
                 seconds = time.monotonic() - clock
                 print(

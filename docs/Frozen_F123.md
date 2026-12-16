@@ -1,8 +1,10 @@
 # 冻结 FlowMoDL 的 B8F 和 F3 全量对照
 
-默认入口 [train_b8f_f3_full.sh](../scripts/train_b8f_f3_full.sh) 保留两个模型。主对照 `velocity` 使用 B8F。F3 在它的第八级去噪器和 CG 之间增加一个由实测邻居驱动的复数残差头。现阶段小样本结果支持验证 F3 的速度收益，方向误差和峰值仍需单独检查。旧的 `joint` 训练入口保持原默认值。
+如需复现旧版冻结对照，入口  [train_b8f_f3_frozen_pair.sh](../scripts/train_b8f_f3_frozen_pair.sh) 保留两个模型。主对照 `velocity` 使用 B8F。F3 在它的第八级去噪器和 CG 之间增加一个由实测邻居驱动的复数残差头。现阶段小样本结果支持验证 F3 的速度收益，方向误差和峰值仍需单独检查。旧的 `joint` 训练入口保持原默认值。
 
-## 运行全量实验
+## 运行冻结消融
+
+当前单模型联合微调见 [集群训练说明](../README.md)。本页的两阶段命令只用于历史对照。
 
 先按 [项目 README](../README.md) 配置依赖、原始清单和训练数据。运行环境需要已有的原始 FlowMoDL 教师。可以用映射文件，也可以用平铺病例目录 `FLOW_DATA_ROOT` 代替 `FLOW_MAPPING`。
 
@@ -13,8 +15,8 @@ export FLOW_MAPPING=/path/to/source_mapping.csv
 export FLOW_OUTPUT=/path/to/output
 export CUDA_VISIBLE_DEVICES=0
 
-bash scripts/train_b8f_f3_full.sh --name frozen_pair --plan
-bash scripts/train_b8f_f3_full.sh --name frozen_pair
+bash scripts/train_b8f_f3_frozen_pair.sh --name frozen_pair --plan
+bash scripts/train_b8f_f3_frozen_pair.sh --name frozen_pair
 ```
 
 两阶段各自覆盖原 Train 全部 694 个扫描。每阶段默认 10 轮，每轮每扫描抽取 8 个随机窗口，共 5,552 次更新。每个窗口含 6 帧、8 个读出切片和全部四个编码。窗口位置可以重叠。各阶段用相同 seed 和相同病例、轮次的采样计划。同一病例同一轮共享一个在线生成的 Gaussian、PR4D、pseudo 或 UIH 掩码，目标 R 从 10–50 连续均匀抽取。实际倍率受整数采样点预算约束。评测需另外锁定病例和掩码，两阶段都不读取测试影像。

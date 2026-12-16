@@ -1,28 +1,103 @@
-# 4D Flow MRI · 冻结 FlowMoDL 的 B8F 与 F3
+# 4D Flow MRI 重建 · 速度感知数据一致性与实测邻域 k 空间残差校正
 
-本分支基于 `haosen/baselin_ablation` 的 `877bc66`，合入 [4DFlow_improvement](https://github.com/Haosen-Zhang/4DFlow_improvement/tree/995871d) 的模型、配置和实验脚本。原九组实验的入口保留在 [experiments/paper](experiments/paper/README.md)。
+**集群只需运行一个训练任务**，入口为 [scripts/train_b8f_f3_full.sh](scripts/train_b8f_f3_full.sh)。它加载原版 [FlowMoDL](https://github.com/tgottwald/FlowMoDL) 权重，从第一步起同时更新主干和两个新增模块。无需先训练原版、单独训练中间模型、运行消融或下载本地小样本缓存。
 
-**全量训练使用 [scripts/train_b8f_f3_full.sh](scripts/train_b8f_f3_full.sh)**。第一阶段冻结原版 FlowMoDL，训练 B8F 的 32 个速度感知 CG 系数。第二阶段冻结 B8F，训练 F3 的 4,448 个残差头参数。每阶段 10 轮，覆盖全部 694 个原 Train 扫描，每轮 5,552 个窗口。单进程单卡。训练时逐例逐轮从 Gaussian、PR4D、pseudo、UIH 选择一种掩码，目标加速倍率在 10 到 50 间连续均匀采样。模型、配置、断点与小样本对照见 [完整说明](docs/Frozen_F123.md)。
+## 这个模型做了什么
 
-首次使用可按 [集群环境说明](experiments/paper/CLUSTER_TRAINING.md) 安装 Python 3.12、PyTorch 和 torchvision。克隆时选当前分支，用下列命令获取固定版本的作者代码和依赖。若已准备好环境和子模块，直接使用对应 Python 即可。
+实验名 `B8F_F3` 表示在八级 FlowMoDL 里加入下面两项改动。每一级先做时空去噪，再用共轭梯度法（CG）求解与实测 k 空间一致的复数图像。四个编码分别是一个参考编码和三个速度编码。
+
+| 组成 | 在网络中的位置与作用 | 可训练参数 | 初始学习率 |
+|---|---|---:|---:|
+| 预训练 FlowMoDL 主干 | 8 级独立时空去噪器和原有数据一致性参数，全部微调 | 1,289,232 | 3e-5 |
+| [速度感知 CG，含血流注意力](experiments/phase_cg/velocity_cg.py)（B8F） | 每一级结合病例的 VENC、三个速度编码与参考编码的相位差，调整数据一致性求解中不同速度方向的惩罚强度。用当前先验估计血流显著区域，每级学习 4 个系数。 | 32 | 5e-4 |
+| [实测邻域复数残差头](experiments/geometry/f_heads.py)（F3） | 在第 8 级去噪和最后一次 CG 之间，对每个未采点，在当前窗口的同帧及前后最多 2 帧内找最近的 4 个实测点。连续坐标网络根据时空距离、编码和信号特征预测复权重，聚合实测残差，再将校正量回投到图像。 | 4,448 | 5e-4 |
+
+合计 **1,293,712 个可训练参数**。新增的 CG 系数和残差头输出层从零初始化，使起点与预训练主干的重建对齐。训练保留八级图像、速度及方向深监督和 CUT 编码差分损失。末级还使用复数残差与编码差分残差各占一半的辅助损失，默认乘 0.03。前向重建覆盖全部未采点，只有这项辅助监督按窗口分层抽取最多 4,096 个点。标签和分割只用于训练监督及窗口选择。
+
+## 1. 准备集群环境
+
+从本分支根目录运行。下例使用 Linux、Python 3.12 和 CUDA 12.4 对应的 PyTorch。可按集群的驱动与软件镜像调整安装命令。代码会复用仓库中锁定版本的两个作者库。已有这些依赖的环境可直接指定自己的 Python。
 
 ```bash
-git clone --branch 4DFlow_improvement --single-branch git@github.com:guopengf/NV-Raw2insights-MRI.git
+git clone --single-branch --branch 4DFlow_improvement \
+  git@github.com:guopengf/NV-Raw2insights-MRI.git
 cd NV-Raw2insights-MRI
+conda create -y -n flow-joint python=3.12 pip
+conda activate flow-joint
+python -m pip install torch==2.6.0 torchvision==0.21.0 \
+  --index-url https://download.pytorch.org/whl/cu124
 python -m experiments.paper.bootstrap --fetch-authors --install-deps
 export PYTHON="$PWD/experiments/paper/.venv/bin/python"
-export FLOW_TEACHER=/path/to/flowmodl_epoch0050.pt
-export FLOW_MAPPING=/path/to/source_mapping.csv
-export FLOW_OUTPUT="$PWD/outputs"
-export CUDA_VISIBLE_DEVICES=0
-
-bash scripts/train_b8f_f3_full.sh --name frozen_pair --plan
-bash scripts/train_b8f_f3_full.sh --name frozen_pair
+export PYTHONNOUSERSITE=1
+"$PYTHON" -m pip check
 ```
 
-默认使用仓库已有的 `experiments/paper/inputs/final_dataset_manifest.csv`。清单外置可设 `FLOW_MANIFEST`。平铺目录可用 `FLOW_DATA_ROOT` 代替 `FLOW_MAPPING`，原始路径已挂载时两者都可不设。权重、映射和病例文件由训练环境提供。输出目录与数据目录分开。
+仓库沿用 [原对照分支](https://github.com/guopengf/NV-Raw2insights-MRI/tree/haosen/baselin_ablation) 的作者代码、清单与采样套件。如果已有该环境，确认所用提交包含本页的单模型训练入口，再使用 `python -m experiments.paper.bootstrap --fetch-authors` 检查作者库。
 
-`--plan` 检查清单和训练预算，不会开始训练或逐例验证 MRI 文件。中断后用同一命令加 `--resume`。独立推理加载 `$FLOW_OUTPUT/full/frozen_pair_f3/F3.pt`。原版参照使用未改动的教师权重，B8F 对照保存在第一阶段。
+## 2. 在作业环境设置数据和权重
+
+每次提交作业都要让计算节点继承这些环境变量。将示例路径替换成计算节点可见的实际路径。教师权重由项目组单独提供，原始 MRI 和路径映射也由集群提供。使用独立的可写输出目录并保留断点，避开数据目录、`/media` 和 `/mnt/nas`。
+
+```bash
+export PYTHON="$PWD/experiments/paper/.venv/bin/python"
+export PYTHONNOUSERSITE=1
+export FLOW_TEACHER=/path/to/flowmodl_epoch0050.pt
+export FLOW_OUTPUT=/path/to/persistent_training_outputs
+export FLOW_DATA_ROOT=/path/to/final/4DFlow
+unset FLOW_MAPPING
+```
+
+- 上例使用平铺目录，每例按 `$FLOW_DATA_ROOT/<case_id>/` 组织，包含 `kdata_full.mat`、`coilmap.mat`、`segmask.mat`、`params.csv`。
+- 若数据分散在多处，改用 `unset FLOW_DATA_ROOT` 和 `export FLOW_MAPPING=/path/to/source_mapping.csv`。映射文件的 `target_file` 对应原清单，`source_file` 为计算节点能读取的绝对路径，另需 `size_bytes` 和 `shape` 两列。
+- 若原清单中的路径可直接读取，取消上述两项。默认清单为 `experiments/paper/inputs/final_dataset_manifest.csv`，可用 `FLOW_MANIFEST` 指定其外部副本。保留原始分组和完整 694 例 Train。
+
+## 3. 预检并启动单模型训练
+
+使用**单进程、单 GPU**。由调度器分配可见 GPU，进程默认使用 `cuda:0`。在仓库根目录执行。
+
+```bash
+# 核对分组、总步数和可训练参数量，不读取 MRI
+bash scripts/train_b8f_f3_full.sh --name joint_f3 --plan
+
+# 检查 Train 文件存在且非空、病例元数据和原版 136 个权重张量
+bash scripts/train_b8f_f3_full.sh --name joint_f3 --check-inputs
+
+# 在已分配 GPU 的作业里运行
+bash scripts/train_b8f_f3_full.sh --name joint_f3
+```
+
+如果通过 Slurm 排队，可用下列命令**代替上面的正式启动命令**，按集群要求补充分区、账号、CPU、内存和时限。工作目录及数据路径需能在计算节点访问。
+
+```bash
+sbatch --job-name=flow-joint --gres=gpu:1 --export=ALL --chdir="$PWD" \
+  --wrap='bash scripts/train_b8f_f3_full.sh --name joint_f3'
+```
+
+预期日志为 `ONE joint model`、`FlowMoDL (unfrozen)` 和 `trainable=1,293,712`。每轮 694 个扫描，每扫描 8 个随机窗口，共 **5,552 次更新**。默认 10 轮，合计 **55,520 次更新**。每个窗口含 6 个连续时相、8 个读出切片、全部四编码和线圈。每级最多 30 步 CG。
+
+每个扫描每轮在线生成一张全时序采样图，从 Gaussian、PR4D、pseudo、UIH 选择一种。目标加速倍率在 **[10, 50] 连续均匀采样**，实际倍率受整数采样点预算约束。同一扫描本轮的所有窗口、编码、线圈和读出切片共享该图。训练只使用原 Train。
+
+## 4. 试跑、续训与导出
+
+如需先确认显存，在首次正式启动时加 `--pause-step 1`。这会保存真实的第一步。继续同一作业或中断恢复时使用下列命令。不同矩阵和线圈数的显存需求会变化。
+
+```bash
+bash scripts/train_b8f_f3_full.sh --name joint_f3 --resume
+```
+
+保留同一版本、配置、数据布局和输出目录。默认第 1 步、每 25 步和每轮末保存断点。若需更小的读出窗口，用新名字启动，例如 `--name joint_f3_x4 --x-slices 4`。调整轮数可用 `--epochs 20`，续训时沿用相同选项。支持 `--fp32` 禁用 BF16。
+
+模型文件位于 `$FLOW_OUTPUT/full/joint_f3/B8F_F3/`。
+
+| 文件 | 用途 |
+|---|---|
+| `last.pt` | 续训断点，含主干、CG、残差头和优化器、调度器状态 |
+| `history.csv`、`status.json` | 训练损失、耗时和状态 |
+| `F3.pt` | 训练完成后导出的完整联合模型，含微调过的主干。可用 [FrozenFlow.load](experiments/geometry/f_model.py) 做推理。类名表示推理时关闭梯度。 |
+
+[联合训练代码](experiments/geometry/f_joint.py) · [联合微调配置](configs/temporal/joint_f3.json) · [采样配置](configs/common.json) · [残差头配置](configs/temporal/frozen_heads.json)
+
+[历史冻结消融](docs/Frozen_F123.md) 和 [原九组对照](experiments/paper/README.md) 保留独立入口。下方原项目说明涉及其他训练流程，此次集群任务到此结束。
 
 ---
 

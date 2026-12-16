@@ -135,14 +135,18 @@ class VelocityUnroll(JointUnroll):
         self.flow_gain = nn.Parameter(torch.zeros(len(self.base.cascades))) if mode == "B8F" else None
 
     def stage(self, k, x, ahy, mask, coils, rate, v, prior=None):
+        den = self.base.cascades[k].denoiser
+        z = den(x, usrate=rate) if prior is None else prior(k, den, x, rate)
+        return self.solve_prior(k, z, ahy, mask, coils, rate, v)
+
+    def solve_prior(self, k, z, ahy, mask, coils, rate, v):
+        """Freeze the velocity metric only after any learned prior correction."""
         f, fh = make_sense_ops(coils, decouple_readout=True)
 
         def normal(h):
             return fh(mask * f(h))
 
         stage = self.base.cascades[k]
-        # Finish the learned prior before freezing coordinates, attention and K for CG.
-        z = stage.denoiser(x, usrate=rate) if prior is None else prior(k, stage.denoiser, x, rate)
         lam = stage._effective_lam(rate, z)
         frame = coordinates(z)
         at_z = normal(z)
@@ -162,7 +166,14 @@ class VelocityUnroll(JointUnroll):
         """Readout IFFT has already been applied. venc is metadata, not an ROI."""
         return self._unroll(y, mask, coils, rate, venc)
 
-    def _unroll(self, y, mask, coils, rate, venc, prior=None):
+    def _unroll(self, y, mask, coils, rate, venc, prior=None, *, final_prior=None):
+        """Optional final_prior returns (corrected prior, training-only predictions).
+
+        Keep its auxiliary graph outside the checkpointed CG solve. No captured
+        state is mutated when checkpointing recomputes a cascade in backward.
+        """
+        if prior is not None and final_prior is not None:
+            raise ValueError("Use only one prior callback")
         if y.ndim != 7 or y.size(1) != 4:
             raise ValueError("Expected [batch,4,coils,time,z,y,x]")
         if self.attention_mode != "aligned" and (self.training or self.mode != "B8F"):
@@ -171,11 +182,15 @@ class VelocityUnroll(JointUnroll):
         _, fh = make_sense_ops(coils, decouple_readout=True)
         x = ahy = fh(mask * y)
         outputs = []
-        for k in range(len(self.base.cascades)):
-            args = (k, x, ahy, mask, coils, rate, v, prior)
-            if self.training and self.recompute:
-                x = checkpoint(self.stage, *args, use_reentrant=False, preserve_rng_state=False)
+        for k, cascade in enumerate(self.base.cascades):
+            if final_prior is not None and k == len(self.base.cascades) - 1:
+                z, aux = final_prior(cascade.denoiser, x, rate)
+                op, args = self.solve_prior, (k, z, ahy, mask, coils, rate, v)
             else:
-                x = self.stage(*args)
+                op, args = self.stage, (k, x, ahy, mask, coils, rate, v, prior)
+            if self.training and self.recompute:
+                x = checkpoint(op, *args, use_reentrant=False, preserve_rng_state=False)
+            else:
+                x = op(*args)
             outputs.append(x)
-        return outputs
+        return (outputs, aux) if final_prior is not None else outputs
