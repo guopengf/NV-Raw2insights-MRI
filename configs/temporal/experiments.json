@@ -1,0 +1,118 @@
+{
+  "settings": {
+    "stages": [
+      5,
+      6,
+      7,
+      8
+    ],
+    "channels": 16,
+    "hidden": 32,
+    "radius": 2,
+    "max_frames": 48,
+    "reduction": 4,
+    "difference": true,
+    "timing": "auto"
+  },
+  "finetune": {
+    "lr": 3e-05,
+    "new_lr": 0.0005,
+    "eta_min": 1e-06,
+    "vel_warmup_start": 0,
+    "vel_warmup_epochs": 1,
+    "ang_warmup_start": 0,
+    "ang_warmup_epochs": 1
+  },
+  "dev_rates": [
+    30,
+    40,
+    50
+  ],
+  "default": [
+    "continue",
+    "cut",
+    "phase",
+    "velocity",
+    "discrete",
+    "inr"
+  ],
+  "variants": {
+    "continue": {
+      "base": "E0",
+      "cut": false
+    },
+    "cut": {
+      "base": "B0",
+      "cut": true
+    },
+    "phase": {
+      "base": "B5",
+      "cut": true
+    },
+    "velocity_only": {
+      "base": "B8F",
+      "cut": false
+    },
+    "metric": {
+      "base": "B8",
+      "cut": true
+    },
+    "velocity": {
+      "base": "B8F",
+      "cut": true
+    },
+    "discrete": {
+      "base": "B8F",
+      "cut": true,
+      "D": "table"
+    },
+    "index": {
+      "base": "B8F",
+      "cut": true,
+      "D": "index"
+    },
+    "index_T": {
+      "base": "B8F",
+      "cut": true,
+      "D": "index_T"
+    },
+    "inr": {
+      "base": "B8F",
+      "cut": true,
+      "D": "inr"
+    },
+    "cycle_local": {
+      "base": "B8F",
+      "cut": true,
+      "E": "table",
+      "local_only": true
+    },
+    "cycle": {
+      "base": "B8F",
+      "cut": true,
+      "E": "table"
+    },
+    "cycle_index": {
+      "base": "B8F",
+      "cut": true,
+      "E": "index"
+    },
+    "cycle_inr": {
+      "base": "B8F",
+      "cut": true,
+      "E": "inr"
+    },
+    "joint": {
+      "base": "B8F",
+      "cut": true,
+      "D": "inr",
+      "E": "inr"
+    },
+    "inr_plain": {
+      "base": "B8F",
+      "cut": true,
+      "D": "inr",
+      "difference": false
+    }
+  }
+}

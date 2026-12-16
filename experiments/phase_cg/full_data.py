@@ -1,0 +1,135 @@
+"""Streaming Train reader. One acquisition pattern per case/epoch, new slabs each epoch."""
+
+import hashlib
+import random
+from concurrent.futures import ThreadPoolExecutor
+
+import h5py
+import numpy as np
+import torch
+from windows import (
+    CaseFrames,
+    as_complex,
+    make_batch,
+    read_params,
+    sampler,
+    shape_for,
+    stats,
+)
+
+
+def plan_slabs(cfg, key, shape, epoch):
+    """Random contiguous x crops and cyclic cardiac crops, independent of worker order."""
+    _, nt, _, _, _, nx = shape
+    data = cfg["data"]
+    width, frames, count = data["x_slices"], data["frames"], data["samples_per_case"]
+    if not (0 < width <= nx and 0 < frames <= nt and count > 0):
+        raise ValueError(f"Invalid window settings for {key}")
+    seed = hashlib.sha256(f"{cfg['seed']}/{key}/{epoch}/full".encode()).digest()
+    rng = np.random.default_rng(int.from_bytes(seed[:16], "little"))
+    phase = int(rng.integers(nt))
+    return [
+        (
+            np.arange(width) + rng.integers(nx - width + 1),
+            (np.arange(frames) + phase + i * nt // count) % nt
+            if not data.get("open_time", False)
+            else np.arange(frames) + (phase + i * nt // count) % (nt - frames + 1),
+            None,
+            None,
+        )
+        for i in range(count)
+    ]
+
+
+def case_windows(cfg, case, epoch, skip, sampling):
+    if case["dataset_group"] != "train":
+        raise ValueError("Only original Train records are eligible")
+    key = case["case_id"]
+    paths = case["files"]
+    before = stats(case)
+    params = read_params(paths["params.csv"])
+    venc = torch.tensor(
+        [float(v) for v in params["VENC"].split(";")], dtype=torch.float32
+    )
+    if not torch.isfinite(venc).all() or not (venc > 0).all():
+        raise ValueError(f"Invalid VENC in {key}")
+    with h5py.File(paths["segmask.mat"], "r") as f:
+        roi = f["segmask"][...] > 0.5
+    with h5py.File(paths["coilmap.mat"], "r") as f:
+        coils = as_complex(f["coilmap"][...])
+    with h5py.File(paths["kdata_full.mat"], "r", rdcc_nbytes=64 * 1024**2) as f:
+        raw = f["kdata_full"]
+        e, nt, c, z, y, nx = raw.shape
+        if (
+            e != 4
+            or list(raw.shape) != shape_for(case)
+            or coils.shape != (c, z, y, nx)
+            or roi.shape != (z, y, nx)
+        ):
+            raise ValueError(f"Invalid k-space, coil or ROI shape in {key}")
+        plans = plan_slabs(cfg, key, raw.shape, epoch)[skip:]
+        frames = CaseFrames(raw, plans, cfg["data"]["case_cache_mib"] * 1024**2)
+        pattern, info = sampling.get(key, epoch - 1, nt, z, y)
+        for i, (xs, ts, _, _) in enumerate(plans):
+            sub = (
+                np.broadcast_to(pattern, (len(ts), z, y))
+                if pattern.ndim == 2
+                else pattern[ts]
+            )
+            maps = torch.from_numpy(np.take(coils, xs, axis=-1))
+            maps = maps / torch.linalg.vector_norm(maps, dim=0, keepdim=True).clamp_min(
+                1e-8
+            )
+            full = torch.from_numpy(frames.read(i, ts, xs)).permute(0, 2, 1, 4, 5, 3)
+            if not torch.isfinite(full).all() or not torch.isfinite(maps).all():
+                raise ValueError(f"Nonfinite input in {key}")
+            mask = dict(
+                mask=torch.from_numpy(sub.astype(np.uint8)),
+                R=float(info["requested_R_grid"]),
+                seed=int(info["seed"]),
+                method=info["method"],
+            )
+            yield dict(
+                full=full,
+                coils=maps,
+                venc=venc,
+                roi=torch.from_numpy(np.take(roi, xs, axis=-1)),
+                masks=[mask],
+                xs=xs, ts=ts, nt=nt,
+            )
+            del full, maps
+    if before != stats(case):
+        raise RuntimeError(f"Source changed while reading {key}")
+
+
+class FullReader:
+    """Keep case windows contiguous for I/O. Prefetch one CPU window without a disk cache."""
+
+    def __init__(self, cfg, device):
+        self.cfg = cfg
+        self.device = device
+        self.sampling = sampler(cfg)
+
+    def _stream(self, group, seed, epoch, skip):
+        cases = list(group)
+        random.Random(seed + epoch).shuffle(cases)
+        first, offset = divmod(skip, self.cfg["data"]["samples_per_case"])
+        for case in cases[first:]:
+            for win in case_windows(self.cfg, case, epoch, offset, self.sampling):
+                yield case["case_id"], win
+            offset = 0
+
+    def train_batches(self, group, seed, epoch, skip, use_cut):
+        stream = self._stream(group, seed, epoch, skip)
+        try:
+            with ThreadPoolExecutor(1) as workers:
+                future = workers.submit(next, stream, None)
+                while (item := future.result()) is not None:
+                    key, win = item
+                    future = workers.submit(next, stream, None)
+                    for name in ("full", "coils", "venc", "roi"):
+                        win[name] = win[name].unsqueeze(0).to(self.device)
+                    yield key, make_batch(win, 0, use_cut)
+                    del item, win
+        finally:
+            stream.close()

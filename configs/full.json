@@ -1,0 +1,23 @@
+{
+  "mode": "full",
+  "profile": "full",
+  "order": [
+    "B8F"
+  ],
+  "training": {
+    "epochs": 50,
+    "log_every": 10,
+    "vel_warmup_start": 8,
+    "vel_warmup_epochs": 12,
+    "ang_warmup_start": 20,
+    "ang_warmup_epochs": 12,
+    "eta_min": 1e-06,
+    "snapshot_interval": 5
+  },
+  "data": {
+    "frames": 6,
+    "x_slices": 64,
+    "samples_per_case": 8,
+    "case_cache_mib": 512
+  }
+}

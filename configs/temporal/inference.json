@@ -1,0 +1,8 @@
+{
+  "schedules": {"legacy": 6, "tile": 6, "overlap": 6, "long": 12, "full": 0},
+  "scales": ["window", "shared"],
+  "rates": [30,40,50],
+  "grid_length": 6,
+  "min_grid_frames": 20,
+  "peak_quantile": 0.95
+}

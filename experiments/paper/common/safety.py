@@ -24,9 +24,12 @@ class OutputGuard:
             if not any(path.is_relative_to(root) for root in roots):
                 roots.append(path)
         self.protected = tuple(roots)
+        self.output_root = None
 
     def check(self, path):
         path = Path(path).expanduser().resolve()
+        if self.output_root is not None and not path.is_relative_to(self.output_root):
+            raise ValueError(f"Output escapes run directory: {path}")
         if any(path == p or path.is_relative_to(p) for p in self.protected):
             raise ValueError(f"Refusing output inside read-only dataset: {path}")
         if path == ROOT or self.protected and any(p.is_relative_to(path) for p in self.protected):

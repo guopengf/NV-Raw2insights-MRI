@@ -1,0 +1,9 @@
+{
+  "epochs": 10,
+  "x_slices": 8,
+  "residual_weight": 0.03,
+  "head": "F3",
+  "base": "B8F",
+  "backbone_lr": 0.00003,
+  "additions_lr": 0.0005
+}
