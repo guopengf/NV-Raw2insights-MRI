@@ -10,10 +10,11 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}" MKL_NUM_THREADS="${MKL_NUM_THREAD
 export FLOW_GPU="${FLOW_GPU:-${CUDA_VISIBLE_DEVICES:-default}}"
 if [ "${FLOW_NPROC:-1}" -gt 1 ]; then
   export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-  # Some starts hang for good before the first update: a rank that is late with its first window loads a kernel
-  # (cuModuleLoadData) while the other ranks already wait for it inside NCCL's NVLink SHARP buffer registration
-  # of the gradient all-reduce, and neither side moves on. Without NVLS the all-reduce has no such registration.
-  # scripts/slurm/hel_flow_joint.slurm still restarts a start that makes no progress.
+  # Known problem, not solved: some starts hang for good before the first update. A rank that is late with its
+  # first window sits in cuModuleLoadData (first use of a jitted kernel: complex abs or angle) while the other
+  # ranks already wait for it in the gradient all-reduce. Seen with NVLS on (4 of 4 starts at one resume point)
+  # and with NVLS off (1 of 3 starts), so NVLS off may make it rarer but does not remove it. A later start
+  # works; scripts/slurm/hel_flow_joint.slurm restarts a start that makes no progress.
   export NCCL_NVLS_ENABLE="${NCCL_NVLS_ENABLE:-0}"
   exec "${PYTHON:-python}" -m torch.distributed.run --nproc_per_node="$FLOW_NPROC" experiments/geometry/f_joint.py "$@"
 fi
