@@ -10,9 +10,11 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}" MKL_NUM_THREADS="${MKL_NUM_THREAD
 export FLOW_GPU="${FLOW_GPU:-${CUDA_VISIBLE_DEVICES:-default}}"
 if [ "${FLOW_NPROC:-1}" -gt 1 ]; then
   export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-  # Known problem, cause not found: about one start in four hangs for good before the first update (one rank
-  # spins in cuModuleLoadData loading a kernel while the others wait for it in the gradient all-reduce).
-  # A later start works; scripts/slurm/hel_flow_joint.slurm restarts a start that makes no progress.
+  # Some starts hang for good before the first update: a rank that is late with its first window loads a kernel
+  # (cuModuleLoadData) while the other ranks already wait for it inside NCCL's NVLink SHARP buffer registration
+  # of the gradient all-reduce, and neither side moves on. Without NVLS the all-reduce has no such registration.
+  # scripts/slurm/hel_flow_joint.slurm still restarts a start that makes no progress.
+  export NCCL_NVLS_ENABLE="${NCCL_NVLS_ENABLE:-0}"
   exec "${PYTHON:-python}" -m torch.distributed.run --nproc_per_node="$FLOW_NPROC" experiments/geometry/f_joint.py "$@"
 fi
 exec "${PYTHON:-python}" -Bu experiments/geometry/f_joint.py "$@"
