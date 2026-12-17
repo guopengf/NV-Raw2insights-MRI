@@ -8,10 +8,10 @@ import numpy as np
 import torch
 
 from .common.data import sense_adjoint
-from .common.safety import sha256
+from .common.safety import ROOT, sha256
 
 
-LEARNED = {"ours", "flowvn", "flowmodl", "cut_4dflow"}
+LEARNED = {"ours", "flowvn", "flowmodl", "cut_4dflow", "b8f_f3"}
 
 
 class Predictor:
@@ -29,6 +29,21 @@ class Predictor:
             if not torch.cuda.is_available():
                 raise RuntimeError("CUDA unavailable")
             torch.cuda.set_device(self.device)
+        if self.method == "b8f_f3":
+            # Joint FlowMoDL + velocity CG + F3 residual head (experiments/geometry). It has its own inference class and
+            # file format (scripts/export_f3_epoch.py, or F3.pt of a finished run); the class loads the weights strictly.
+            import sys
+
+            for folder in ("experiments/temporal", "experiments/phase_cg"):  # its modules import each other by bare name
+                sys.path.insert(0, str(ROOT / folder))
+            from experiments.geometry.f_model import FrozenFlow
+
+            self.model = FrozenFlow.load(checkpoint, self.device)
+            state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+            self.provenance = {"method": self.method, "checkpoint": str(Path(checkpoint).resolve()),
+                               "checkpoint_sha256": sha256(checkpoint), "epoch": state.get("epoch"),
+                               "optimizer_steps": state.get("step"), "uses_ema": False}
+            return
         if self.method == "ours":
             from .ours.run import Ours
 
@@ -86,6 +101,16 @@ class Predictor:
             value = reconstruct(self.adapter.model, raw, b["mask"][:, None, None, :, :, :, None],
                                 b["coils"].permute(0, 1, 3, 4, 2).contiguous(),
                                 b["acceleration"].float(), per_encoding=False, decouple_readout=True)
+            value = value.permute(0, 1, 2, 5, 3, 4)
+        elif self.method == "b8f_f3":
+            from observations import verify_encoding  # experiments/temporal
+
+            scan = b["scan"]  # the case's params.csv fields, added by infer.reconstruct
+            venc = torch.tensor(verify_encoding(scan), dtype=torch.float32, device=self.device)[None]
+            # The model takes the hybrid-space window as it is (kx already inverse-transformed), x last.
+            value = self.model(b["kspace"].permute(0, 1, 3, 2, 5, 6, 4).contiguous(), b["mask"][:, None, None, :, :, :, None],
+                               b["coils"].permute(0, 1, 3, 4, 2).contiguous(), b["acceleration"].float(), venc,
+                               nt=int(b["native_shape"][0, 1]), fov=[float(v) for v in scan["FOV"].split(";")])
             value = value.permute(0, 1, 2, 5, 3, 4)
         else:
             from src.models.conditioning import build_m

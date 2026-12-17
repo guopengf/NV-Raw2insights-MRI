@@ -17,7 +17,7 @@ import torch
 
 from .common.case_data import FullCase, read_pipeline, select_cases
 from .common.safety import ROOT, sha256
-from .common.windows import Assembly, windows
+from .common.windows import Assembly, Window, windows
 from .predictor import LEARNED, Predictor
 
 
@@ -76,6 +76,17 @@ def window_groups(data, plan, acceleration, mask, size):
         stop.set()  # the consumer failed or finished: let the loader thread end
 
 
+def open_tiles(nt, nx, frames, slices):
+    """Time tiles of consecutive frames, for a model trained without wrapping around the cardiac cycle: the last
+    tile is shifted back and emits only the frames no earlier tile gave (as merge="tile" already does along x)."""
+    frames = min(frames, nt)
+    for ti in range(0, nt, frames):
+        first = min(ti, nt - frames)
+        for w in windows(1, nx, 1, slices, center_time=False, merge="tile"):  # the x tiling only
+            yield Window(first + np.arange(frames), w.slices,
+                         np.arange(ti - first, ti - first + min(frames, nt - ti)), w.emit_x)
+
+
 def reconstruct(data, predictor, directory, guard, request, mask, *, overwrite=False, windows_per_pass=1):
     metadata = guard.check(directory / "reconstruction.json")
     destination = guard.check(directory / "reconstruction.npy")
@@ -104,9 +115,13 @@ def reconstruct(data, predictor, directory, guard, request, mask, *, overwrite=F
             window_settings = request["window"]
             # Only our model takes several windows in one call; the baselines keep one window per pass.
             size = windows_per_pass if request["method"] == "ours" else 1
-            plan = windows(shape[1], shape[-1], window_settings["frames"], window_settings["slices"],
-                           center_time=request["method"] == "ours", merge=window_settings["merge"])
+            if window_settings["merge"] == "tile_open":
+                plan = open_tiles(shape[1], shape[-1], window_settings["frames"], window_settings["slices"])
+            else:
+                plan = windows(shape[1], shape[-1], window_settings["frames"], window_settings["slices"],
+                               center_time=request["method"] == "ours", merge=window_settings["merge"])
             for group, batch in window_groups(data, plan, request["R"], mask, size):
+                batch["scan"] = data.params  # VENC and FOV for b8f_f3; the other methods ignore it
                 prediction = predictor(batch)
                 for i, window in enumerate(group):
                     assembly.add(prediction[i:i + 1], window, float(batch["scale"][i]))
@@ -179,6 +194,8 @@ def main():
             else:
                 ns, nf = cfg["paper"]["num_slices"], cfg["paper"]["num_frames"]
                 merge = args.merge or pipeline["inference"]["ours_merge" if method == "ours" else "neural_merge"]
+                if method == "b8f_f3":
+                    merge = "tile_open"  # trained on consecutive frames only: no cyclic wrap in the last time tile
             request = {"experiment": name, "method": method, "case_id": case["case_id"],
                        "dataset_group": case["dataset_group"], "case_directory": case["directory"],
                        "R": int(r), "seed": pipeline["mask"]["seed"], "shape": [4, nt, nz, ny, nx],
