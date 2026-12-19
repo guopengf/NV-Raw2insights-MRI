@@ -123,6 +123,16 @@ def solve_dc(mode, z, ahy, normal, at_z, lam, frame, v, rho, gain, steps, attent
     return conjugate_gradient(lhs, ahy + lam * z, z, steps)
 
 
+def encoding_weight(h, differential):
+    """P + differential * (I-P), where P projects onto the shared encoding."""
+    if not math.isfinite(differential) or differential <= 0:
+        raise ValueError("A positive finite differential weight is required")
+    if differential == 1:
+        return h
+    common = h.mean(1, keepdim=True)
+    return common + differential * (h - common)
+
+
 class VelocityUnroll(JointUnroll):
     """B2g/B7 controls, B8 velocity metric and B8F with flow attention. A off, C on."""
 
@@ -139,7 +149,7 @@ class VelocityUnroll(JointUnroll):
         z = den(x, usrate=rate) if prior is None else prior(k, den, x, rate)
         return self.solve_prior(k, z, ahy, mask, coils, rate, v)
 
-    def solve_prior(self, k, z, ahy, mask, coils, rate, v):
+    def solve_prior(self, k, z, ahy, mask, coils, rate, v, *, differential=1.0, anchor=None):
         """Freeze the velocity metric only after any learned prior correction."""
         f, fh = make_sense_ops(coils, decouple_readout=True)
 
@@ -147,7 +157,7 @@ class VelocityUnroll(JointUnroll):
             return fh(mask * f(h))
 
         stage = self.base.cascades[k]
-        lam = stage._effective_lam(rate, z)
+        lam = stage._effective_lam(rate, z) if anchor is None else anchor(rate)
         frame = coordinates(z)
         at_z = normal(z)
         rho = None
@@ -158,6 +168,17 @@ class VelocityUnroll(JointUnroll):
             r = rate.reshape(-1, 1, 1, 1, 1, 1)
             rho = torch.exp(math.log(4) * torch.tanh(b + c * torch.log(r / 30) + d * (2 * s - 1)))
         gain = None if self.flow_gain is None else self.flow_gain[k]
+        if differential != 1.0:
+            # Shared sampling and coil maps make the encoding projection commute
+            # with A. Weight both sides, including the cached product at z.
+            # Estimate the B8F statistic from the original residual above.
+            raw_normal = normal
+            ahy = encoding_weight(ahy, differential)
+            at_z = encoding_weight(at_z, differential)
+
+            def normal(h):
+                return encoding_weight(raw_normal(h), differential)
+
         return solve_dc(
             self.mode, z, ahy, normal, at_z, lam, frame, v, rho, gain, self.steps, self.attention_mode
         )

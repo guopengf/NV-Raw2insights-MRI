@@ -1,0 +1,10 @@
+{
+  "epochs": 50,
+  "x_slices": 8,
+  "residual_weight": 0.03,
+  "measurement_noise": [0.0, 0.015, 0.0, 0.06],
+  "limits": {"rho": 0.025807764512938827, "rho_diff": 0.08202483240914933},
+  "differential": 0.0625,
+  "transport": {"width": 40, "steps": 4, "sigma": 0.05},
+  "matching_weight": 0.1
+}

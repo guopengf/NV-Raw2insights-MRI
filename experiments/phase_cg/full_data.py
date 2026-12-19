@@ -70,6 +70,11 @@ def case_windows(cfg, case, epoch, skip, sampling):
         plans = plan_slabs(cfg, key, raw.shape, epoch)[skip:]
         frames = CaseFrames(raw, plans, cfg["data"]["case_cache_mib"] * 1024**2)
         pattern, info = sampling.get(key, epoch - 1, nt, z, y)
+        context = None
+        if cfg["data"].get("acquisition_context"):
+            # Sampler output is read-only. Own one CPU mask per scan, including
+            # the static UIH case, and share it across the consecutive windows.
+            context = np.broadcast_to(pattern, (nt, z, y)).copy()
         for i, (xs, ts, _, _) in enumerate(plans):
             sub = (
                 np.broadcast_to(pattern, (len(ts), z, y))
@@ -89,7 +94,7 @@ def case_windows(cfg, case, epoch, skip, sampling):
                 seed=int(info["seed"]),
                 method=info["method"],
             )
-            yield dict(
+            win = dict(
                 full=full,
                 coils=maps,
                 venc=venc,
@@ -97,7 +102,10 @@ def case_windows(cfg, case, epoch, skip, sampling):
                 masks=[mask],
                 xs=xs, ts=ts, nt=nt,
             )
-            del full, maps
+            if context is not None:
+                win["acquired_mask"] = context
+            yield win
+            del full, maps, win
     if before != stats(case):
         raise RuntimeError(f"Source changed while reading {key}")
 
@@ -129,7 +137,10 @@ class FullReader:
                     future = workers.submit(next, stream, None)
                     for name in ("full", "coils", "venc", "roi"):
                         win[name] = win[name].unsqueeze(0).to(self.device)
-                    yield key, make_batch(win, 0, use_cut)
-                    del item, win
+                    batch = make_batch(win, 0, use_cut)
+                    if "acquired_mask" in win:
+                        batch.update(acquired_mask=win["acquired_mask"], times=win["ts"].tolist())
+                    yield key, batch
+                    del item, win, batch
         finally:
             stream.close()

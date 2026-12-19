@@ -1,6 +1,8 @@
 # 4D Flow MRI 重建 · 速度感知数据一致性与实测邻域 k 空间残差校正
 
-**集群只需运行一个训练任务**，入口为 [scripts/train_b8f_f3_full.sh](scripts/train_b8f_f3_full.sh)。它加载原版 [FlowMoDL](https://github.com/tgottwald/FlowMoDL) 权重，从第一步起同时更新主干和两个新增模块。无需先训练原版、单独训练中间模型、运行消融或下载本地小样本缓存。
+**从零训练的逐模块消融**用 [scripts/train_condition_scratch.sh](scripts/train_condition_scratch.sh)。各组独立随机初始化，默认从 FlowMoDL 到共模与差分 CG 加 Condition。额外的相位 Flow Matching 仅在指定 S6 时启用。查看[训练计划、模型加载与方法说明](docs/4DFLOW_CONDITION.md)。先用 `bash scripts/train_condition_scratch.sh --plan` 检查组别，无需权重，也不启动训练。
+
+**原有 B8F + F3 联合微调**继续用 [scripts/train_b8f_f3_full.sh](scripts/train_b8f_f3_full.sh)。它加载原版 [FlowMoDL](https://github.com/tgottwald/FlowMoDL) 权重，从第一步起同时更新主干和两个新增模块。下面的单模型说明仍适用于该入口。
 
 ## 这个模型做了什么
 
