@@ -103,7 +103,7 @@ class Reader(FullReader):
             yield key, b
 
 
-def loss_step(net, batch, criterion, t, epoch, step, use_cut):
+def loss_step(net, batch, criterion, t, epoch, step, use_cut, *, diagnostics=None, update=None):
     levels = t["measurement_noise"]
     # Rotate among the fixed levels to avoid always perturbing the same window positions.
     dose = levels[(step + epoch - 1 + step // 8) % len(levels)]
@@ -122,7 +122,7 @@ def loss_step(net, batch, criterion, t, epoch, step, use_cut):
             step=step,
             seed=61000000 + step,
         )
-    total, parts = objective(images, b, criterion, t, epoch, step, use_cut)
+    total, parts = objective(images, b, criterion, t, epoch, step if update is None else update, use_cut)
     if "f3" in aux:
         ids, w, prior, delta = aux["f3"]
         target = flat(b["full"])[ids] - prior
@@ -133,7 +133,13 @@ def loss_step(net, batch, criterion, t, epoch, step, use_cut):
         s = torch.rand((len(b["target"]),), device=device, generator=gen)
         transport_loss = net.transport.matching_loss(aux["path"], b["target"], s)
         total = total + t["matching_weight"] * transport_loss
-    if step == 0 or (step + 1) % t["log_every"] == 0:
+    if diagnostics is not None:
+        diagnostics.update(noise=dose, **aux["measurements"])
+        if "path" in aux:
+            diagnostics["matching"] = transport_loss.detach()
+        if "f3" in aux:
+            diagnostics["f3"] = error.detach()
+    elif step == 0 or (step + 1) % t["log_every"] == 0:
         print(f"step={step + 1} noise={dose} acquisition={aux['measurements']}", flush=True)
     return total, parts
 

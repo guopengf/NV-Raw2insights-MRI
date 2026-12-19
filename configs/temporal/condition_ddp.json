@@ -1,0 +1,9 @@
+{
+  "lambda_floor": 0.05,
+  "epochs": 1,
+  "snapshot_updates": 16,
+  "prefetch": 8,
+  "lr": 0.0005,
+  "case_cache_mib": 3072,
+  "packed_read_limit_mib": 14336
+}

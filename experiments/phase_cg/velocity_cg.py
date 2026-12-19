@@ -149,7 +149,7 @@ class VelocityUnroll(JointUnroll):
         z = den(x, usrate=rate) if prior is None else prior(k, den, x, rate)
         return self.solve_prior(k, z, ahy, mask, coils, rate, v)
 
-    def solve_prior(self, k, z, ahy, mask, coils, rate, v, *, differential=1.0, anchor=None):
+    def solve_prior(self, k, z, ahy, mask, coils, rate, v, *, differential=1.0, anchor=None, lambda_floor=0.0):
         """Freeze the velocity metric only after any learned prior correction."""
         f, fh = make_sense_ops(coils, decouple_readout=True)
 
@@ -158,6 +158,8 @@ class VelocityUnroll(JointUnroll):
 
         stage = self.base.cascades[k]
         lam = stage._effective_lam(rate, z) if anchor is None else anchor(rate)
+        if lambda_floor > 0:
+            lam = lam.clamp_min(lambda_floor)
         frame = coordinates(z)
         at_z = normal(z)
         rho = None

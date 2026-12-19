@@ -41,7 +41,7 @@ def plan_slabs(cfg, key, shape, epoch):
     ]
 
 
-def case_windows(cfg, case, epoch, skip, sampling):
+def case_windows(cfg, case, epoch, skip, sampling, *, stop=None, frame_reader=CaseFrames):
     if case["dataset_group"] != "train":
         raise ValueError("Only original Train records are eligible")
     key = case["case_id"]
@@ -67,8 +67,8 @@ def case_windows(cfg, case, epoch, skip, sampling):
             or roi.shape != (z, y, nx)
         ):
             raise ValueError(f"Invalid k-space, coil or ROI shape in {key}")
-        plans = plan_slabs(cfg, key, raw.shape, epoch)[skip:]
-        frames = CaseFrames(raw, plans, cfg["data"]["case_cache_mib"] * 1024**2)
+        plans = plan_slabs(cfg, key, raw.shape, epoch)[skip:stop]
+        frames = frame_reader(raw, plans, cfg["data"]["case_cache_mib"] * 1024**2)
         pattern, info = sampling.get(key, epoch - 1, nt, z, y)
         context = None
         if cfg["data"].get("acquisition_context"):

@@ -27,6 +27,18 @@ STAGES = {
     "S6": "+ optional phase transport (OFM-TVS)",
 }
 FORMAT = "4dflow-condition-scratch-v1"
+FLOOR_FORMAT = "4dflow-condition-floor-v2"
+
+
+def stage_floors(value):
+    """Accept one lower bound or one per cascade. No trainable or reference coefficients."""
+    if isinstance(value, (float, int)):
+        value = [value] * 8
+    if not isinstance(value, (list, tuple)) or len(value) != 8:
+        raise ValueError("Expected one or eight regularization floors")
+    if any(not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0 for v in value):
+        raise ValueError("Invalid regularization floor")
+    return tuple(map(float, value))
 
 
 @torch.no_grad()
@@ -98,6 +110,11 @@ class ConditionFlow(nn.Module):
         level = int(spec["stage"][1:])
         if legacy and level not in (4, 5):
             raise ValueError("Anchor route requires Dual or Condition")
+        self.lambda_floor = stage_floors(spec.get("lambda_floor", 0.0))
+        if any(self.lambda_floor) and (legacy or level < 4 or spec.get("format") != FLOOR_FORMAT):
+            raise ValueError("A reliability-triggered floor requires a versioned S4-S6 model")
+        if spec.get("format") == FLOOR_FORMAT and "lambda_floor" not in spec:
+            raise ValueError("Missing regularization floor")
         self.spec = copy.deepcopy(spec)
         self.design = spec["design"]
         self.level = level
@@ -213,6 +230,7 @@ class ConditionFlow(nn.Module):
                     v,
                     differential=self.differential if active else 1.0,
                     anchor=anchor,
+                    lambda_floor=self.lambda_floor[k] if active else 0.0,
                 )
 
             x = self._apply_block(solve, z)
@@ -221,7 +239,7 @@ class ConditionFlow(nn.Module):
 
     @classmethod
     def load(cls, path, device="cpu"):
-        """Strict loader for local Condition_Dual_epoch01.pt, Dual_epoch40.pt and scratch snapshots."""
+        """Strict loader for local Condition_Dual_epoch01.pt, Dual_epoch40.pt and scratch or floor snapshots."""
         ck = torch.load(path, map_location="cpu", weights_only=True)
         legacy = ck.get("format") == "4dflow-mode-condition-v1"
         if legacy:
@@ -243,8 +261,8 @@ class ConditionFlow(nn.Module):
                 state[dest] = tensor
         else:
             spec = dict(ck["model_config"])
-            if spec.get("format") != FORMAT or ck["experiment"] != spec["stage"]:
-                raise ValueError("Expected a matching scratch snapshot")
+            if spec.get("format") not in (FORMAT, FLOOR_FORMAT) or ck["experiment"] != spec["stage"]:
+                raise ValueError("Expected a matching Condition snapshot")
             state = ck["model"]
         if torch.device(device).type != "cuda" or not torch.cuda.is_bf16_supported():
             spec["amp_bf16"] = False
