@@ -6,7 +6,7 @@ from pathlib import Path
 
 import torch
 
-from condition_flow import FORMAT, STAGES, ConditionFlow
+from condition_flow import ADAPTIVE_FORMAT, FLOOR_FORMAT, FORMAT, STAGES, ConditionFlow
 from f_full import scan_meta
 from f_heads import flat, residual_loss, settings
 from full_data import FullReader
@@ -20,7 +20,26 @@ RECIPE = ROOT / "configs/temporal/condition_scratch.json"
 DEFAULTS = tuple(name for name in STAGES if name != "S6")
 
 
-def configure(epochs=None, x_slices=None, fp32=False, clean=False):
+def add_floor_options(p, *, scratch=False):
+    """Use the same default for both training entry points. Inference reads the saved format."""
+    group = p.add_mutually_exclusive_group()
+    group.add_argument(
+        "--adaptive", dest="floor_format", action="store_const", const=ADAPTIVE_FORMAT,
+        help="Use reliability-adaptive per-cascade CG floors on S4-S6 (default)",
+    )
+    group.add_argument(
+        "--fixed-floor", dest="floor_format", action="store_const", const=FLOOR_FORMAT,
+        help="Use the configured fixed floor on triggered windows",
+    )
+    if scratch:
+        group.add_argument(
+            "--no-floor", dest="floor_format", action="store_const", const=FORMAT,
+            help="Reproduce the original scratch ladder with encoding weighting alone at S4",
+        )
+    p.set_defaults(floor_format=ADAPTIVE_FORMAT)
+
+
+def configure(epochs=None, x_slices=None, fp32=False, clean=False, *, floor_format=ADAPTIVE_FORMAT):
     recipe = json.loads(RECIPE.read_text())
     cfg = read_config("full")
     t = cfg["training"]
@@ -43,13 +62,17 @@ def configure(epochs=None, x_slices=None, fp32=False, clean=False):
     design = settings()
     if design["seed"] != cfg["seed"]:
         raise ValueError("Inconsistent model and sampling seeds")
+    if floor_format not in (ADAPTIVE_FORMAT, FLOOR_FORMAT, FORMAT):
+        raise ValueError("Unknown CG floor policy")
     cfg["model"].update(
-        format=FORMAT,
+        format=floor_format,
         design=design,
         limits=recipe["limits"],
         differential=recipe["differential"],
         transport=recipe["transport"],
     )
+    if floor_format != FORMAT:
+        cfg["model"]["lambda_floor"] = recipe["lambda_floor"]
     cfg["model"]["amp_bf16"] &= not fp32
     return cfg
 
@@ -57,6 +80,10 @@ def configure(epochs=None, x_slices=None, fp32=False, clean=False):
 def build(cfg, name, device, initialize=True):
     """Only the common trainer may restore a same-run snapshot after construction."""
     spec = dict(cfg["model"], stage=name)
+    # S0-S3 have no measurement reliability probe. Keep their historical model specifications.
+    if name in ("S0", "S1", "S2", "S3"):
+        spec["format"] = FORMAT
+        spec.pop("lambda_floor", None)
     spec["amp_bf16"] &= device.type == "cuda" and torch.cuda.is_bf16_supported()
     net = ConditionFlow(spec).to(device)
     if net.anchors is not None or not all(p.requires_grad for p in net.parameters()):
@@ -149,6 +176,7 @@ def main():
     p = parser(__doc__, variants=False)
     p.allow_abbrev = False
     p.set_defaults(name="condition_scratch")
+    add_floor_options(p, scratch=True)
     p.add_argument("--only", nargs="+", choices=list(STAGES), default=DEFAULTS)
     p.add_argument("--epochs", type=int)
     p.add_argument("--x-slices", type=int)
@@ -168,7 +196,7 @@ def main():
         p.error("For resume or pause select one stage with --only")
     if args.check_inputs and (args.plan or args.resume):
         p.error("Run --check-inputs separately")
-    cfg = configure(args.epochs, args.x_slices, args.fp32, args.clean)
+    cfg = configure(args.epochs, args.x_slices, args.fp32, args.clean, floor_format=args.floor_format)
     cases, train, root = load_dataset(args, cfg)
     updates = full_budget(cfg, [("train", case) for case in train])
     total = cfg["training"]["epochs"] * updates
@@ -187,7 +215,8 @@ def main():
     for name in args.only:
         torch.manual_seed(cfg["seed"])
         model, _, count = build(cfg, name, torch.device("cpu"))
-        print(f"{name} {STAGES[name]} | {count:,} trainable")
+        policy = "adaptive" if model.adaptive else "fixed" if any(model.lambda_floor) else "none"
+        print(f"{name} {STAGES[name]} | {count:,} trainable | floor_policy={policy}")
         del model
     if args.plan:
         return
@@ -207,6 +236,7 @@ def main():
         Path(__file__).parent / n
         for n in (
             "train_scratch.py",
+            "floor_policy.py",
             "condition_adapter.py",
             "condition_flow.py",
             "phase_matching.py",

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import torch
 
-from condition_flow import ConditionFlow, STAGES
+from condition_flow import ADAPTIVE_FORMAT, FLOOR_FORMAT, FORMAT, ConditionFlow, STAGES
 from model import criterion_for
 from phase_matching import PhaseMatching, euler, lift, pair
 from test_velocity import synthetic
@@ -97,6 +97,10 @@ class ConditionChecks(unittest.TestCase):
             for name in STAGES:
                 model = self.fresh(name)
                 self.assertIsNone(model.anchors)
+                eligible = name in ("S4", "S5", "S6")
+                self.assertEqual(model.adaptive, eligible)
+                self.assertEqual(model.spec["format"], ADAPTIVE_FORMAT if eligible else FORMAT)
+                self.assertEqual("lambda_floor" in model.spec, eligible)
                 for key, x in model.base.base.state_dict().items():
                     self.assertTrue(torch.equal(ref[key], x))
         a = self.fresh("S3").eval()
@@ -116,6 +120,14 @@ class ConditionChecks(unittest.TestCase):
         self.batch["descriptor"]["mask"][0, 0, 0] = 1 - self.batch["descriptor"]["mask"][0, 0, 0]
         with self.assertRaises(ValueError):
             self.apply(b)
+
+    def test_scratch_control_modes(self):
+        for mode in (FLOOR_FORMAT, FORMAT):
+            cfg = configure(fp32=True, floor_format=mode)
+            model, spec, _ = build(cfg, "S4", CPU)
+            self.assertFalse(model.adaptive)
+            self.assertEqual(spec["format"], mode)
+            self.assertEqual(model.lambda_floor, (0.05 if mode == FLOOR_FORMAT else 0.0,) * 8)
 
     def test_tvs_triangle_and_relative_lift(self):
         z = torch.randn(2, 4, 3, 9, 11, 2, dtype=torch.complex64)

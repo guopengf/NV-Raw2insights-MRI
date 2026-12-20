@@ -1,5 +1,6 @@
 """CPU regression checks for the triggered CG floor, frozen training and DDP coverage."""
 
+import argparse
 import json
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ from full_data import case_windows
 from test_full import ToyMasks, fixture
 from test_velocity import synthetic
 from train_condition_ddp import TrainingLoss, configuration, initialize, should_finish, verify_frozen
+from train_scratch import add_floor_options
 from velocity_cg import solve_dc
 
 CPU = torch.device("cpu")
@@ -59,7 +61,7 @@ class FrozenChecks(unittest.TestCase):
     @torch.no_grad()
     def test_both_triggers_and_unchanged_reliable_path(self):
         spec = self.cfg["model"]
-        spec.update(lambda_floor=[0.05 * (i + 1) for i in range(8)])
+        spec.update(format=FLOOR_FORMAT, lambda_floor=[0.05 * (i + 1) for i in range(8)])
         net = ConditionFlow(spec).eval()
         for k, stage in enumerate(net.base.base.cascades):
             for p in stage.lam_mlp.parameters():
@@ -91,9 +93,9 @@ class FrozenChecks(unittest.TestCase):
     @torch.no_grad()
     def test_adaptive_cg_and_snapshot(self):
         spec = self.cfg["model"]
-        self.assertEqual(spec["format"], FLOOR_FORMAT)
-        fixed = ConditionFlow(spec).eval()
-        adaptive = ConditionFlow(dict(spec, format=ADAPTIVE_FORMAT)).eval()
+        self.assertEqual(spec["format"], ADAPTIVE_FORMAT)
+        fixed = ConditionFlow(dict(spec, format=FLOOR_FORMAT)).eval()
+        adaptive = ConditionFlow(spec).eval()
         adaptive.load_state_dict(fixed.state_dict())
         self.assertIsNone(adaptive.anchors)
         with self.assertRaises(ValueError):
@@ -169,9 +171,20 @@ class FrozenChecks(unittest.TestCase):
 
 
 class ScheduleChecks(unittest.TestCase):
+    def test_default_and_explicit_floor_modes(self):
+        for scratch in (False, True):
+            p = argparse.ArgumentParser()
+            add_floor_options(p, scratch=scratch)
+            self.assertEqual(p.parse_args([]).floor_format, ADAPTIVE_FORMAT)
+            self.assertEqual(p.parse_args(["--adaptive"]).floor_format, ADAPTIVE_FORMAT)
+            self.assertEqual(p.parse_args(["--fixed-floor"]).floor_format, FLOOR_FORMAT)
+            if scratch:
+                self.assertEqual(p.parse_args(["--no-floor"]).floor_format, FORMAT)
+        self.assertEqual(configuration(1, None, adaptive=False)["model"]["format"], FLOOR_FORMAT)
+
     def test_adaptive_schedule_and_batch(self):
         for world in (2, 4):
-            cfg = configuration(1, None, adaptive=True, world=world)
+            cfg = configuration(1, None, world=world)
             self.assertEqual(cfg["model"]["format"], ADAPTIVE_FORMAT)
             self.assertEqual(cfg["training"]["accumulation"] * world, 4)
         limits = dict(rho=1.0, rho_diff=2.0)

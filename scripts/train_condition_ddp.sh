@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Frozen epoch-40 B8F+F3. Set FLOW_E40, FLOW_OUTPUT and FLOW_MAPPING or pass the equivalent CLI flags.
-# Example: bash scripts/train_condition_ddp.sh --name joint_e40 --epochs 10 --budget-hours 48
+# Defaults to reliability-adaptive per-cascade CG floors. Use --fixed-floor for the control.
+# Example: bash scripts/train_condition_ddp.sh --name adaptive_e40 --epochs 10 --budget-hours 48
 # Add --plan for a CPU check, --check-inputs for Train metadata, or --resume for the same run.
 set -euo pipefail
 umask 077

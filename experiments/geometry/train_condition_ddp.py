@@ -1,6 +1,7 @@
 """Train Condition and phase transport on a fixed epoch-40 B8F+F3 with two or four GPUs, fixed global batch of four.
 
 Run scripts/train_condition_ddp.sh --checkpoint FILE --plan before training.
+Reliability-adaptive floors are the default. Use --fixed-floor for the fixed control.
 --epochs 10 --budget-hours 48 keeps one complete epoch if ten would exceed the budget.
 The budget is a projection at epoch boundaries, not a timeout inside an epoch.
 """
@@ -21,7 +22,7 @@ from condition_flow import ConditionFlow, FLOOR_FORMAT, ADAPTIVE_FORMAT
 from ddp_data import WORLD_SIZE, WINDOWS, lanes_for_rank, plans, to_batch
 from f_full import scan_meta
 from model import ROOT, criterion_for
-from train_scratch import configure, loss_step, RECIPE
+from train_scratch import add_floor_options, configure, loss_step, RECIPE
 from trainer import locked
 from windows import GUARD, atomic_save, read_params, sha256
 from workflow import check_sources, freeze, load_dataset, parser, provenance
@@ -30,11 +31,14 @@ SETTINGS = ROOT / "configs/temporal/condition_ddp.json"
 PREFIXES = ("base.", "head.")
 
 
-def configuration(epochs, budget_hours, *, adaptive=False, world=4):
+def configuration(epochs, budget_hours, *, adaptive=True, world=4):
     if world not in (2, 4):
         raise ValueError("Expected two or four GPUs")
     recipe = json.loads(SETTINGS.read_text())
-    cfg = configure(recipe["epochs"] if epochs is None else epochs)
+    cfg = configure(
+        recipe["epochs"] if epochs is None else epochs,
+        floor_format=ADAPTIVE_FORMAT if adaptive else FLOOR_FORMAT,
+    )
     if budget_hours is not None and (not math.isfinite(budget_hours) or budget_hours <= 0):
         raise ValueError("Expected a positive training budget")
     cfg["data"].update(
@@ -42,9 +46,7 @@ def configuration(epochs, budget_hours, *, adaptive=False, world=4):
     )
     if cfg["data"]["samples_per_case"] != WINDOWS:
         raise ValueError("Unsupported window count")
-    cfg["model"].update(
-        format=ADAPTIVE_FORMAT if adaptive else FLOOR_FORMAT, lambda_floor=recipe["lambda_floor"], stage="S6"
-    )
+    cfg["model"].update(lambda_floor=recipe["lambda_floor"], stage="S6")
     cfg["training"].update(
         freeze_backbone=True,
         lr=recipe["lr"],
@@ -349,7 +351,7 @@ def main():
     p.set_defaults(name="condition_e40")
     p.add_argument("--checkpoint", type=Path, default=os.getenv("FLOW_E40"))
     p.add_argument("--epochs", type=int)
-    p.add_argument("--adaptive", action="store_true")
+    add_floor_options(p)
     p.add_argument("--gpus", type=int, choices=[2, 4], default=4)
     p.add_argument("--budget-hours", type=float)
     p.add_argument("--memory-gib", type=float, help="Optional PyTorch per-rank allocation limit")
@@ -358,7 +360,9 @@ def main():
     args = p.parse_args()
     if not args.checkpoint or not args.checkpoint.is_file():
         p.error("Provide --checkpoint or set FLOW_E40")
-    cfg = configuration(args.epochs, args.budget_hours, adaptive=args.adaptive, world=args.gpus)
+    cfg = configuration(
+        args.epochs, args.budget_hours, adaptive=args.floor_format == ADAPTIVE_FORMAT, world=args.gpus
+    )
     _, train, root = load_dataset(args, cfg)
     plans(train, 1, cfg["seed"])
     rank = int(os.getenv("LOCAL_RANK", 0))
@@ -369,7 +373,7 @@ def main():
         counts = {k: sum(p.numel() for p in module.parameters()) for k, module in net.named_children()}
         print(
             f"Train={len(train)} per_epoch={len(train) * WINDOWS // WORLD_SIZE} updates x {args.gpus} ranks x {WORLD_SIZE // args.gpus} accumulation adaptive={net.adaptive} "
-            f"epochs={cfg['training']['epochs']} floor={net.lambda_floor} parameters={counts}",
+            f"epochs={cfg['training']['epochs']} base_floor={net.lambda_floor} parameters={counts}",
             flush=True,
         )
     if args.plan:
