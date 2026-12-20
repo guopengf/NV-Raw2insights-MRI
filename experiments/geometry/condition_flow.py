@@ -12,6 +12,7 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from condition_adapter import ConditionAdapter, describe
+from floor_policy import schedule
 from f_heads import MeasuredQueries, build_heads, dense
 from model import JointUnroll, conjugate_gradient, make_sense_ops
 from phase_matching import PhaseMatching
@@ -28,6 +29,7 @@ STAGES = {
 }
 FORMAT = "4dflow-condition-scratch-v1"
 FLOOR_FORMAT = "4dflow-condition-floor-v2"
+ADAPTIVE_FORMAT = "4dflow-condition-adaptive-v1"
 
 
 def stage_floors(value):
@@ -111,10 +113,15 @@ class ConditionFlow(nn.Module):
         if legacy and level not in (4, 5):
             raise ValueError("Anchor route requires Dual or Condition")
         self.lambda_floor = stage_floors(spec.get("lambda_floor", 0.0))
-        if any(self.lambda_floor) and (legacy or level < 4 or spec.get("format") != FLOOR_FORMAT):
+        if any(self.lambda_floor) and (
+            legacy or level < 4 or spec.get("format") not in (FLOOR_FORMAT, ADAPTIVE_FORMAT)
+        ):
             raise ValueError("A reliability-triggered floor requires a versioned S4-S6 model")
         if spec.get("format") == FLOOR_FORMAT and "lambda_floor" not in spec:
             raise ValueError("Missing regularization floor")
+        self.adaptive = spec.get("format") == ADAPTIVE_FORMAT
+        if self.adaptive and (self.lambda_floor != (0.05,) * 8 or legacy or level < 4):
+            raise ValueError("Adaptive v1 needs the 0.05 base floor and a non-legacy S4-S6")
         self.spec = copy.deepcopy(spec)
         self.design = spec["design"]
         self.level = level
@@ -132,9 +139,7 @@ class ConditionFlow(nn.Module):
         self.transport = (
             PhaseMatching(**spec["transport"], recompute=self.base.recompute) if level >= 6 else None
         )
-        self.anchors = (
-            nn.ModuleList(InferenceAnchor(s) for s in self.base.base.cascades) if legacy else None
-        )
+        self.anchors = nn.ModuleList(InferenceAnchor(s) for s in self.base.base.cascades) if legacy else None
 
     @property
     def flow_gain(self):
@@ -197,6 +202,12 @@ class ConditionFlow(nn.Module):
         qual = reliability(y, mask, coils) if self.level >= 4 else {}
         active = any(value > self.limits[k] for k, value in qual.items())
         aux = {"measurements": dict(trigger=active, **qual)}
+        floors = self.lambda_floor
+        if self.adaptive:
+            q, floors = schedule(qual, self.limits)
+            if active != (q > 1.0):
+                raise RuntimeError("Inconsistent measurement trigger")
+            aux["measurements"].update(q=q, floor_first=floors[0], floor_last=floors[-1])
         if self.level < 2:
             return self.base(y, mask, coils, rate), aux
         cond = metadata(descriptor, geom, mask, rate, venc, coils, qual) if self.film else None
@@ -230,7 +241,7 @@ class ConditionFlow(nn.Module):
                     v,
                     differential=self.differential if active else 1.0,
                     anchor=anchor,
-                    lambda_floor=self.lambda_floor[k] if active else 0.0,
+                    lambda_floor=floors[k] if active else 0.0,
                 )
 
             x = self._apply_block(solve, z)
@@ -252,16 +263,17 @@ class ConditionFlow(nn.Module):
             state = {}
             for key, tensor in ck["model"].items():
                 dest = (
-                    key.removeprefix("base.e1.")
-                    .removeprefix("adapter.")
-                    .replace("base.anchors.", "anchors.")
+                    key.removeprefix("base.e1.").removeprefix("adapter.").replace("base.anchors.", "anchors.")
                 )
                 if dest in state:
                     raise ValueError("Duplicate key in portable file")
                 state[dest] = tensor
         else:
             spec = dict(ck["model_config"])
-            if spec.get("format") not in (FORMAT, FLOOR_FORMAT) or ck["experiment"] != spec["stage"]:
+            if (
+                spec.get("format") not in (FORMAT, FLOOR_FORMAT, ADAPTIVE_FORMAT)
+                or ck["experiment"] != spec["stage"]
+            ):
                 raise ValueError("Expected a matching Condition snapshot")
             state = ck["model"]
         if torch.device(device).type != "cuda" or not torch.cuda.is_bf16_supported():

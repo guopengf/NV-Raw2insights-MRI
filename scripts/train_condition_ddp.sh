@@ -8,10 +8,12 @@ cd "$(dirname "$0")/.."
 export PYTHONPATH="$PWD/experiments/phase_cg:$PWD:$PWD/experiments/temporal"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}" OPENBLAS_NUM_THREADS=1
 entry=experiments/geometry/train_condition_ddp.py
+workers="${FLOW_GPUS:-4}"
+set -- --gpus "$workers" "$@"
 for arg in "$@"; do
     case "$arg" in
         --plan|--check-inputs|-h|--help) exec "${PYTHON:-python}" -Bu "$entry" "$@" ;;
     esac
 done
-exec "${PYTHON:-python}" -Bu -m torch.distributed.run --nnodes=1 --nproc_per_node=4 \
+exec "${PYTHON:-python}" -Bu -m torch.distributed.run --nnodes=1 --nproc_per_node="$workers" \
     --master_addr=127.0.0.1 --master_port="${MASTER_PORT:-29685}" "$entry" "$@"

@@ -1,4 +1,4 @@
-"""Train Condition and phase transport on a fixed epoch-40 B8F+F3 with four local GPUs.
+"""Train Condition and phase transport on a fixed epoch-40 B8F+F3 with two or four GPUs, fixed global batch of four.
 
 Run scripts/train_condition_ddp.sh --checkpoint FILE --plan before training.
 --epochs 10 --budget-hours 48 keeps one complete epoch if ten would exceed the budget.
@@ -17,8 +17,8 @@ import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 
-from condition_flow import ConditionFlow, FLOOR_FORMAT
-from ddp_data import WORLD_SIZE, WINDOWS, load_cpu, plans, prefetch, to_batch
+from condition_flow import ConditionFlow, FLOOR_FORMAT, ADAPTIVE_FORMAT
+from ddp_data import WORLD_SIZE, WINDOWS, lanes_for_rank, plans, to_batch
 from f_full import scan_meta
 from model import ROOT, criterion_for
 from train_scratch import configure, loss_step, RECIPE
@@ -30,20 +30,28 @@ SETTINGS = ROOT / "configs/temporal/condition_ddp.json"
 PREFIXES = ("base.", "head.")
 
 
-def configuration(epochs, budget_hours):
+def configuration(epochs, budget_hours, *, adaptive=False, world=4):
+    if world not in (2, 4):
+        raise ValueError("Expected two or four GPUs")
     recipe = json.loads(SETTINGS.read_text())
     cfg = configure(recipe["epochs"] if epochs is None else epochs)
     if budget_hours is not None and (not math.isfinite(budget_hours) or budget_hours <= 0):
         raise ValueError("Expected a positive training budget")
-    cfg["data"].update({k: recipe[k] for k in ("case_cache_mib", "packed_read_limit_mib", "prefetch")})
+    cfg["data"].update(
+        {k: recipe[k] for k in ("case_cache_mib", "packed_read_limit_mib", "prefetch", "workers_per_lane")}
+    )
     if cfg["data"]["samples_per_case"] != WINDOWS:
         raise ValueError("Unsupported window count")
-    cfg["model"].update(format=FLOOR_FORMAT, lambda_floor=recipe["lambda_floor"], stage="S6")
+    cfg["model"].update(
+        format=ADAPTIVE_FORMAT if adaptive else FLOOR_FORMAT, lambda_floor=recipe["lambda_floor"], stage="S6"
+    )
     cfg["training"].update(
         freeze_backbone=True,
         lr=recipe["lr"],
         snapshot_updates=recipe["snapshot_updates"],
-        world_size=WORLD_SIZE,
+        world_size=world,
+        accumulation=WORLD_SIZE // world,
+        effective_batch=WORLD_SIZE,
         budget_hours=budget_hours,
         vel_warmup_start=1,
         vel_warmup_epochs=1,
@@ -125,6 +133,7 @@ def signature(cfg, args, root, sha):
         Path(__file__).resolve().parent / f
         for f in (
             "condition_adapter.py",
+            "floor_policy.py",
             "condition_flow.py",
             "phase_matching.py",
             "f_full.py",
@@ -234,35 +243,54 @@ def run(args, root, train, cfg, net, fixed, device, sha):
     if finished(prior):
         return
     for epoch in range(step // steps + 1, t["epochs"] + 1):
-        stream = load_cpu(cfg, train, epoch, rank, step % steps, geometry)
+        stream = lanes_for_rank(cfg, train, epoch, rank, step % steps, geometry)
         tick = time.monotonic()
-        for item in prefetch(stream, cfg["data"]["prefetch"]):
+        for items in stream:
             wait = time.monotonic() - tick
-            _, _, logical, b = to_batch(item, device)
             opt.zero_grad(set_to_none=True)
-            loss, d = ddp(b, epoch, (epoch - 1) * len(train) * WINDOWS + logical, step)
-            loss.backward()
+            micro = []
+            if len(items) != t["accumulation"]:
+                raise RuntimeError("Incomplete effective batch")
+            for j, item in enumerate(items):
+                _, _, logical, batch = to_batch(item, device)
+                with ddp.no_sync() if j + 1 < len(items) else nullcontext():
+                    loss, d = ddp(batch, epoch, (epoch - 1) * len(train) * WINDOWS + logical, step)
+                    (loss / len(items)).backward()
+                stats = torch.stack([loss.detach(), d["matching"], d["f3"]])
+                micro.append(
+                    torch.cat(
+                        [
+                            stats,
+                            stats.new_tensor(
+                                [
+                                    d["trigger"],
+                                    d["rho"],
+                                    d["rho_diff"],
+                                    wait,
+                                    torch.cuda.max_memory_allocated() / 2**30,
+                                    d.get("q", 0.0),
+                                    d.get("floor_first", 0.0),
+                                    d.get("floor_last", 0.0),
+                                    logical,
+                                    d["noise"],
+                                ]
+                            ),
+                        ]
+                    )
+                )
+                del batch, loss, d, stats
             if step == 0 and any(p.grad is None for p in trainable):
                 raise RuntimeError("Missing adapter or transport gradients")
             grad = torch.nn.utils.clip_grad_norm_(trainable, t["clip_grad_norm"], error_if_nonfinite=True)
-            stats = torch.stack([loss.detach(), d["matching"], d["f3"], grad])
-            row = torch.cat(
-                [
-                    stats,
-                    stats.new_tensor(
-                        [
-                            d["trigger"],
-                            d["rho"],
-                            d["rho_diff"],
-                            wait,
-                            torch.cuda.max_memory_allocated() / 2**30,
-                        ]
-                    ),
-                ]
-            )
-            rows = torch.empty((WORLD_SIZE, row.numel()), device=device, dtype=row.dtype)
-            dist.all_gather_into_tensor(rows.view(-1), row.contiguous())
+            local = torch.stack(micro)
+            local = torch.cat(
+                [local[:, :3], grad.detach().expand(len(micro), 1), local[:, 3:]], 1
+            ).contiguous()
+            rows = local.new_empty((WORLD_SIZE, local.size(1)))
+            dist.all_gather_into_tensor(rows.view(-1), local.view(-1))
             values = rows.cpu()
+            if len(set(values[:, 12].tolist())) != WORLD_SIZE:
+                raise RuntimeError("Repeated logical window")
             if not torch.isfinite(values).all():
                 raise FloatingPointError("Non-finite DDP training step")
             opt.step()
@@ -289,13 +317,19 @@ def run(args, root, train, cfg, net, fixed, device, sha):
                     grad=round(float(values[:, 3].mean()), 7),
                     max_wait_s=round(float(values[:, 7].max()), 3),
                     peak_GiB=round(float(values[:, 8].max()), 3),
+                    active_windows=int(values[:, 4].sum()),
+                    q=values[:, 9].tolist(),
+                    first_floor=values[:, 10].tolist(),
+                    last_floor=values[:, 11].tolist(),
+                    logical=values[:, 12].int().tolist(),
+                    noise=values[:, 13].tolist(),
                     time=time.time(),
                 )
-                if step == 1 or step % t["snapshot_updates"] == 0 and step % steps:
+                if step in (1, 4) or step % t["snapshot_updates"] == 0 and step % steps:
                     save(elapsed)
                 GUARD.json(path / "status.json", info)
                 print(json.dumps(info), flush=True)
-            del item, b, d, loss
+            del items, item, local, rows, micro
             tick = time.monotonic()
         if step != epoch * steps:
             raise RuntimeError("Incomplete rank schedule")
@@ -315,6 +349,8 @@ def main():
     p.set_defaults(name="condition_e40")
     p.add_argument("--checkpoint", type=Path, default=os.getenv("FLOW_E40"))
     p.add_argument("--epochs", type=int)
+    p.add_argument("--adaptive", action="store_true")
+    p.add_argument("--gpus", type=int, choices=[2, 4], default=4)
     p.add_argument("--budget-hours", type=float)
     p.add_argument("--memory-gib", type=float, help="Optional PyTorch per-rank allocation limit")
     p.add_argument("--resume", action="store_true")
@@ -322,7 +358,7 @@ def main():
     args = p.parse_args()
     if not args.checkpoint or not args.checkpoint.is_file():
         p.error("Provide --checkpoint or set FLOW_E40")
-    cfg = configuration(args.epochs, args.budget_hours)
+    cfg = configuration(args.epochs, args.budget_hours, adaptive=args.adaptive, world=args.gpus)
     _, train, root = load_dataset(args, cfg)
     plans(train, 1, cfg["seed"])
     rank = int(os.getenv("LOCAL_RANK", 0))
@@ -332,7 +368,7 @@ def main():
     if rank == 0:
         counts = {k: sum(p.numel() for p in module.parameters()) for k, module in net.named_children()}
         print(
-            f"Train={len(train)} per_epoch={len(train) * WINDOWS // WORLD_SIZE} updates x {WORLD_SIZE} ranks "
+            f"Train={len(train)} per_epoch={len(train) * WINDOWS // WORLD_SIZE} updates x {args.gpus} ranks x {WORLD_SIZE // args.gpus} accumulation adaptive={net.adaptive} "
             f"epochs={cfg['training']['epochs']} floor={net.lambda_floor} parameters={counts}",
             flush=True,
         )
@@ -345,7 +381,7 @@ def main():
             scan_meta(c)
         print("Train inputs validated", len(train))
         return
-    if int(os.environ.get("WORLD_SIZE", 0)) != WORLD_SIZE or int(os.environ["RANK"]) != rank:
+    if int(os.environ.get("WORLD_SIZE", 0)) != args.gpus or int(os.environ["RANK"]) != rank:
         p.error("Run on one node through scripts/train_condition_ddp.sh")
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)

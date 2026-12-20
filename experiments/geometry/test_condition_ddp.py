@@ -9,8 +9,9 @@ from unittest.mock import patch
 import h5py
 import torch
 
-from condition_flow import ConditionFlow, FORMAT, stage_floors
+from condition_flow import ADAPTIVE_FORMAT, FLOOR_FORMAT, ConditionFlow, FORMAT, stage_floors
 from ddp_data import load_cpu, plans, prefetch, to_batch
+from floor_policy import schedule
 from full_data import case_windows
 from test_full import ToyMasks, fixture
 from test_velocity import synthetic
@@ -87,6 +88,46 @@ class FrozenChecks(unittest.TestCase):
                     expected = expected.clamp_min(net.lambda_floor[k])
                 self.assertTrue(torch.equal(expected, call.args[5]))
 
+    @torch.no_grad()
+    def test_adaptive_cg_and_snapshot(self):
+        spec = self.cfg["model"]
+        self.assertEqual(spec["format"], FLOOR_FORMAT)
+        fixed = ConditionFlow(spec).eval()
+        adaptive = ConditionFlow(dict(spec, format=ADAPTIVE_FORMAT)).eval()
+        adaptive.load_state_dict(fixed.state_dict())
+        self.assertIsNone(adaptive.anchors)
+        with self.assertRaises(ValueError):
+            ConditionFlow(dict(spec, format=ADAPTIVE_FORMAT, lambda_floor=0.0))
+
+        limits = adaptive.limits
+        with patch("condition_flow.reliability", return_value=dict(limits)):
+            y, info = self.predict(adaptive)
+            self.assertFalse(info["trigger"])
+            self.assertEqual(info["floor_first"], 0.0)
+            self.assertEqual(info["floor_last"], 0.0)
+            self.assertTrue(torch.equal(y, self.predict(fixed)[0]))
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "adaptive.pt"
+            torch.save(dict(experiment="S6", model_config=adaptive.spec, model=adaptive.state_dict()), path)
+            restored = ConditionFlow.load(path)
+        for key in ("rho", "rho_diff"):
+            quality = dict(limits)
+            quality[key] *= 2
+            with patch("condition_flow.reliability", return_value=quality):
+                with patch("velocity_cg.solve_dc", wraps=solve_dc) as calls:
+                    y, info = self.predict(adaptive)
+                self.assertTrue(torch.equal(y, self.predict(restored)[0]))
+            self.assertEqual(info["q"], 2.0)
+            self.assertAlmostEqual(info["floor_first"], 0.025)
+            self.assertAlmostEqual(info["floor_last"], 0.1)
+            self.assertEqual(calls.call_count, 8)
+            for k, call in enumerate(calls.call_args_list):
+                stage = adaptive.base.base.cascades[k]
+                lam = stage._effective_lam(self.batch["inputs"][3], call.args[1])
+                floor = 0.025 * 4 ** (k / 7)
+                self.assertTrue(torch.equal(call.args[5], lam.clamp_min(floor)))
+
     def test_frozen_graph_and_reload(self):
         spec = self.cfg["model"]
         source = dict(spec, format=FORMAT, stage="S3")
@@ -128,6 +169,23 @@ class FrozenChecks(unittest.TestCase):
 
 
 class ScheduleChecks(unittest.TestCase):
+    def test_adaptive_schedule_and_batch(self):
+        for world in (2, 4):
+            cfg = configuration(1, None, adaptive=True, world=world)
+            self.assertEqual(cfg["model"]["format"], ADAPTIVE_FORMAT)
+            self.assertEqual(cfg["training"]["accumulation"] * world, 4)
+        limits = dict(rho=1.0, rho_diff=2.0)
+        self.assertEqual(schedule(limits, limits), (1.0, (0.0,) * 8))
+        for q in (1.01, 2.0, 20.0):
+            measured, floors = schedule(dict(rho=0.0, rho_diff=2 * q), limits)
+            self.assertEqual(measured, q)
+            self.assertTrue(all(a < b for a, b in zip(floors, floors[1:])))
+            for a, b in zip(floors, reversed(floors)):
+                self.assertAlmostEqual(a * b, 0.05 ** 2)
+        for bad in (float("nan"), float("inf"), -1.0):
+            with self.assertRaises(ValueError):
+                schedule(dict(rho=bad, rho_diff=0.0), limits)
+
     def test_full_coverage_and_budget(self):
         row = dict(shape=json.dumps([4, 10, 2, 8, 10, 12]), target_file="/toy/kdata_full.mat")
         train = [dict(dataset_group="train", rows=[row]) for _ in range(694)]

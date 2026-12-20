@@ -6,6 +6,7 @@ import random
 import threading
 
 import numpy as np
+from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
 from full_data import case_windows
 from windows import CaseFrames, make_batch, sampler, shape_for
@@ -94,10 +95,11 @@ def load_cpu(cfg, train, epoch, rank, start_at, metadata):
     sampling = sampler(cfg)
     read = functools.partial(buffered_frames, packed_limit=cfg["data"]["packed_read_limit_mib"] * 2**20)
     consumed = 0
-    for i, lo, n, code in plans(train, epoch, cfg["seed"])[rank]:
+    worker = get_worker_info()
+    for group, (i, lo, n, code) in enumerate(plans(train, epoch, cfg["seed"])[rank]):
         passed = max(0, start_at - consumed)
         consumed += n
-        if passed >= n:
+        if passed >= n or (worker and group % worker.num_workers != worker.id):
             continue
         case = train[i]
         geom, spacing, organ = metadata[i]
@@ -162,3 +164,57 @@ def to_batch(item, device):
         spacing_xyz_mm=spacing,
     )
     return i, win_id, logical, b
+
+
+class Lane(IterableDataset):
+    """CPU workers own whole scans. Return the original logical update for ordered reduction."""
+
+    def __init__(self, cfg, train, epoch, lane, skip, metadata):
+        self.params = (cfg, train, epoch, lane, skip, metadata)
+
+    def __iter__(self):
+        cfg, train, epoch, lane, skip, _ = self.params
+        group_order = {i: g for g, (i, lo, n, code) in enumerate(plans(train, epoch, cfg["seed"])[lane])}
+        for item in load_cpu(*self.params):
+            i, window, *_ = item
+            slot = group_order[i] * WINDOWS + window
+            if group_order[i] == (len(train) - 2) // WORLD_SIZE:
+                slot -= (lane // 2) * (WINDOWS // 2)
+            yield slot, item
+
+
+def unchanged(item):
+    return item
+
+
+def ordered(loader, skip):
+    pending = {}
+    for slot, item in loader:
+        if slot < skip or slot in pending:
+            raise ValueError("Duplicate training item")
+        pending[slot] = item
+        while skip in pending:
+            yield pending.pop(skip)
+            skip += 1
+    if pending:
+        raise ValueError("Missing training item")
+
+
+def lanes_for_rank(cfg, train, epoch, rank, skip, metadata):
+    world = cfg["training"]["world_size"]
+    if WORLD_SIZE % world or not 0 <= rank < world:
+        raise ValueError("Inconsistent number of physical ranks")
+    streams = []
+    for lane in range(rank, WORLD_SIZE, world):
+        loader = DataLoader(
+            Lane(cfg, train, epoch, lane, skip, metadata),
+            batch_size=None,
+            num_workers=cfg["data"]["workers_per_lane"],
+            prefetch_factor=cfg["data"]["prefetch"],
+            multiprocessing_context="spawn",
+            collate_fn=unchanged,
+            pin_memory=False,
+            timeout=1200,
+        )
+        streams.append(ordered(iter(loader), skip))
+    return zip(*streams, strict=True)
