@@ -58,7 +58,8 @@ def case_windows(cfg, case, epoch, skip, sampling, *, stop=None, frame_reader=Ca
     key = case["case_id"]
     store = h5_store(case)
     if store is not None:
-        yield from h5_windows(cfg, case, epoch, skip, sampling, store)
+        # frame_reader only bounds raw .mat reads; the store is read one frame at a time anyway
+        yield from h5_windows(cfg, case, epoch, skip, sampling, store, stop)
         return
     paths = case["files"]
     before = stats(case)
@@ -125,7 +126,7 @@ def case_windows(cfg, case, epoch, skip, sampling, *, stop=None, frame_reader=Ca
         raise RuntimeError(f"Source changed while reading {key}")
 
 
-def h5_windows(cfg, case, epoch, skip, sampling, path):
+def h5_windows(cfg, case, epoch, skip, sampling, path, stop=None):
     """The windows of case_windows, read from hybrid/target [T,X,E,C,Z,Y,2] (kx already inverse-transformed)."""
     key = case["case_id"]
     before = path.stat()
@@ -148,8 +149,11 @@ def h5_windows(cfg, case, epoch, skip, sampling, path):
         if not torch.isfinite(venc).all() or not (venc > 0).all():
             raise ValueError(f"Invalid VENC in {key}")
         roi = f["segmask"][...] > 0.5  # [X,Z,Y]
-        plans = plan_slabs(cfg, key, (e, nt, c, z, y, nx), epoch)[skip:]
+        plans = plan_slabs(cfg, key, (e, nt, c, z, y, nx), epoch)[skip:stop]
         pattern, info = sampling.get(key, epoch - 1, nt, z, y)
+        context = None
+        if cfg["data"].get("acquisition_context"):
+            context = np.broadcast_to(pattern, (nt, z, y)).copy()  # one mask per scan, as in case_windows
         for xs, ts, _, _ in plans:
             sub = (
                 np.broadcast_to(pattern, (len(ts), z, y))
@@ -177,7 +181,7 @@ def h5_windows(cfg, case, epoch, skip, sampling, path):
                 seed=int(info["seed"]),
                 method=info["method"],
             )
-            yield dict(
+            win = dict(
                 full=full,
                 coils=maps,
                 venc=venc,
@@ -185,7 +189,10 @@ def h5_windows(cfg, case, epoch, skip, sampling, path):
                 masks=[mask],
                 xs=xs, ts=ts, nt=nt,
             )
-            del full, maps
+            if context is not None:
+                win["acquired_mask"] = context
+            yield win
+            del full, maps, win
     after = path.stat()
     if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
         raise RuntimeError(f"Source changed while reading {key}")

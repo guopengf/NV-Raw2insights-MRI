@@ -64,6 +64,28 @@ class StoreChecks(unittest.TestCase):
                 self.assertTrue(torch.equal(a["masks"][0]["mask"], b["masks"][0]["mask"]))
                 self.assertEqual((a["xs"].tolist(), a["ts"].tolist(), a["nt"]), (b["xs"].tolist(), b["ts"].tolist(), b["nt"]))
 
+    def test_store_serves_the_condition_readers(self):
+        """The window range (stop) and the per-scan acquisition mask match the raw path."""
+        cfg = read_config("full")
+        cfg["data"].update(samples_per_case=3, frames=3, x_slices=3, acquisition_context=True)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "raw").mkdir()
+            case = fixture(root / "raw")
+            raw = list(case_windows(cfg, case, 2, 0, ToyMasks(), stop=2)) + list(case_windows(cfg, case, 2, 2, ToyMasks()))
+            store(case, root)
+            with mock.patch.dict(os.environ, {"FLOW_H5_ROOT": str(root)}):
+                head = list(case_windows(cfg, case, 2, 0, ToyMasks(), stop=2))
+                tail = list(case_windows(cfg, case, 2, 2, ToyMasks()))
+            self.assertEqual((len(raw), len(head), len(tail)), (3, 2, 1))
+            for a, b in zip(raw, head + tail):
+                self.assertEqual(a["ts"].tolist(), b["ts"].tolist())
+                torch.testing.assert_close(a["full"], b["full"], rtol=0, atol=1e-6)
+                scan = b["acquired_mask"]
+                self.assertEqual(scan.shape, (b["nt"], *b["masks"][0]["mask"].shape[-2:]))
+                self.assertTrue(np.array_equal(a["acquired_mask"], scan))
+                self.assertTrue(np.array_equal(scan[b["ts"]].astype(np.uint8), b["masks"][0]["mask"].numpy()))
+
     def test_rank_shares_cover_the_cohort(self):
         cfg = read_config("full")
         rows = lambda c, z: [dict(target_file=f"/c{c}/kdata_full.mat", shape=f"[4,8,{c % 3 + 2},{z},9,12]")]
