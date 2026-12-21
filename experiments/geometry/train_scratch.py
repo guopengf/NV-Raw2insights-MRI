@@ -1,5 +1,6 @@
 """Independent, matched training from scratch. No teacher or pretrained weights."""
 
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,10 @@ from scripts.temporal_full import full_budget
 from trainer import locked, run
 from windows import GUARD, read_params, sha256
 from workflow import check_sources, compute_device, freeze, load_dataset, parser, provenance, read_config
+
+from experiments.paper.common import distributed
+
+WORLD, RANK, LOCAL_RANK = distributed.environment()  # (1, 0, 0) unless started by torchrun
 
 RECIPE = ROOT / "configs/temporal/condition_scratch.json"
 DEFAULTS = tuple(name for name in STAGES if name != "S6")
@@ -112,8 +117,8 @@ def perturb(batch, fraction, seed):
 
 
 class Reader(FullReader):
-    def __init__(self, cfg, device, metadata):
-        super().__init__(cfg, device)
+    def __init__(self, cfg, device, metadata, world=1, rank=0):
+        super().__init__(cfg, device, world, rank)
         self.metadata = metadata
 
     def train_batches(self, group, seed, epoch, skip, use_cut):
@@ -199,20 +204,27 @@ def main():
     cfg = configure(args.epochs, args.x_slices, args.fp32, args.clean, floor_format=args.floor_format)
     cases, train, root = load_dataset(args, cfg)
     updates = full_budget(cfg, [("train", case) for case in train])
+    if WORLD > 1:
+        # As in f_joint.py: one update averages the gradient of WORLD windows, one per GPU.
+        if args.plan or args.check_inputs or len(args.only) != 1:
+            p.error("Multi-GPU training runs one stage (--only); run --plan and --check-inputs as a single process")
+        updates = -(-len(train) // WORLD) * cfg["data"]["samples_per_case"]
     total = cfg["training"]["epochs"] * updates
     if args.pause_step is not None and not 1 <= args.pause_step <= total:
         p.error("--pause-step must fall inside the training budget")
     held = {tuple(c["case_id"].split("_")[:2]) for c in cases if c["dataset_group"] != "train"}
     overlap = sum(tuple(c["case_id"].split("_")[:2]) in held for c in train)
-    print(
-        f"SCRATCH | {len(train)} original Train scans, {overlap} overlapping subject proxies | "
-        f"{updates} steps/epoch, {total} updates per arm | {root}"
-    )
-    print(
-        "Independent initialization, shared sampling and curriculum. No teacher. Noise fractions:",
-        cfg["training"]["measurement_noise"],
-    )
-    for name in args.only:
+    shared = f" on {WORLD} GPUs ({WORLD} windows per update)" if WORLD > 1 else ""
+    if RANK == 0:
+        print(
+            f"SCRATCH | {len(train)} original Train scans, {overlap} overlapping subject proxies | "
+            f"{updates} steps/epoch, {total} updates per arm{shared} | {root}"
+        )
+        print(
+            "Independent initialization, shared sampling and curriculum. No teacher. Noise fractions:",
+            cfg["training"]["measurement_noise"],
+        )
+    for name in args.only if RANK == 0 else ():
         torch.manual_seed(cfg["seed"])
         model, _, count = build(cfg, name, torch.device("cpu"))
         policy = "adaptive" if model.adaptive else "fixed" if any(model.lambda_floor) else "none"
@@ -230,8 +242,14 @@ def main():
     if args.check_inputs:
         print("Train source and geometry checks passed", len(metadata))
         return
-    device = compute_device(args.device)
+    if WORLD > 1:
+        device = torch.device("cuda", LOCAL_RANK)
+        distributed.initialize(WORLD, RANK, LOCAL_RANK)
+    else:
+        device = compute_device(args.device)
     spec = provenance(cfg, args)
+    if WORLD > 1:
+        spec["world"] = WORLD  # the update budget depends on it; a resume with another GPU count is refused
     sources = [
         Path(__file__).parent / n
         for n in (
@@ -259,10 +277,18 @@ def main():
     for name in args.only:
         if (root / name / "last.pt").exists() != args.resume:
             p.error(f"Use a new --name or explicitly --resume --only {name} for its existing checkpoint")
-    sig = freeze(root, spec)
+    if RANK == 0:
+        sig = freeze(root, spec)
+    if WORLD > 1:
+        torch.distributed.barrier()  # run.json is written (or verified) by rank 0 before the others read it
+        if RANK:
+            if json.loads((root / "run.json").read_text()) != json.loads(json.dumps(spec)):
+                raise RuntimeError("Ranks disagree on code, config, cohort or inputs")
+            sig = {"run": sha256(root / "run.json")}
     for name in args.only:
         path = GUARD.directory(root / name)
-        with locked(path):
+        # Under torchrun rank 0 owns the run directory: it alone holds the lock and writes files.
+        with locked(path) if RANK == 0 else nullcontext():
             if (path / "last.pt").exists() != args.resume:
                 raise RuntimeError("Checkpoint changed while acquiring lock")
             run(
@@ -271,11 +297,13 @@ def main():
                 {"train": train},
                 name,
                 device,
-                Reader(cfg, device, metadata),
+                Reader(cfg, device, metadata, WORLD, RANK),
                 sig,
                 pause_step=args.pause_step,
                 factory=build,
                 loss_step=loss_step,
+                world=WORLD,
+                rank=RANK,
             )
 
 

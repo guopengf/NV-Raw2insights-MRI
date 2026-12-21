@@ -122,6 +122,7 @@ def reconstruct(data, predictor, directory, guard, request, mask, *, overwrite=F
                                center_time=request["method"] == "ours", merge=window_settings["merge"])
             for group, batch in window_groups(data, plan, request["R"], mask, size):
                 batch["scan"] = data.params  # VENC and FOV for b8f_f3; the other methods ignore it
+                batch["acquired"], batch["case_id"] = mask, request["case_id"]  # for the "condition" descriptor
                 prediction = predictor(batch)
                 for i, window in enumerate(group):
                     assembly.add(prediction[i:i + 1], window, float(batch["scale"][i]))
@@ -194,7 +195,7 @@ def main():
             else:
                 ns, nf = cfg["paper"]["num_slices"], cfg["paper"]["num_frames"]
                 merge = args.merge or pipeline["inference"]["ours_merge" if method == "ours" else "neural_merge"]
-                if method == "b8f_f3":
+                if method in ("b8f_f3", "condition"):
                     merge = "tile_open"  # trained on consecutive frames only: no cyclic wrap in the last time tile
             request = {"experiment": name, "method": method, "case_id": case["case_id"],
                        "dataset_group": case["dataset_group"], "case_directory": case["directory"],

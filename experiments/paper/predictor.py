@@ -11,7 +11,7 @@ from .common.data import sense_adjoint
 from .common.safety import ROOT, sha256
 
 
-LEARNED = {"ours", "flowvn", "flowmodl", "cut_4dflow", "b8f_f3"}
+LEARNED = {"ours", "flowvn", "flowmodl", "cut_4dflow", "b8f_f3", "condition"}
 
 
 class Predictor:
@@ -29,16 +29,22 @@ class Predictor:
             if not torch.cuda.is_available():
                 raise RuntimeError("CUDA unavailable")
             torch.cuda.set_device(self.device)
-        if self.method == "b8f_f3":
+        if self.method in ("b8f_f3", "condition"):
             # Joint FlowMoDL + velocity CG + F3 residual head (experiments/geometry). It has its own inference class and
             # file format (scripts/export_f3_epoch.py, or F3.pt of a finished run); the class loads the weights strictly.
+            # "condition" is a Condition model (docs/4DFLOW_CONDITION.md), loaded from a training snapshot
+            # (epoch_NN.pt or last.pt of train_scratch.py or train_condition_ddp.py).
             import sys
 
             for folder in ("experiments/temporal", "experiments/phase_cg"):  # its modules import each other by bare name
                 sys.path.insert(0, str(ROOT / folder))
-            from experiments.geometry.f_model import FrozenFlow
+            if self.method == "condition":
+                sys.path.append(str(ROOT / "experiments/geometry"))  # last: its evaluate.py, train.py must not shadow
+                from condition_flow import ConditionFlow as Model
+            else:
+                from experiments.geometry.f_model import FrozenFlow as Model
 
-            self.model = FrozenFlow.load(checkpoint, self.device)
+            self.model = Model.load(checkpoint, self.device)
             state = torch.load(checkpoint, map_location="cpu", weights_only=True)
             self.provenance = {"method": self.method, "checkpoint": str(Path(checkpoint).resolve()),
                                "checkpoint_sha256": sha256(checkpoint), "epoch": state.get("epoch"),
@@ -102,15 +108,23 @@ class Predictor:
                                 b["coils"].permute(0, 1, 3, 4, 2).contiguous(),
                                 b["acceleration"].float(), per_encoding=False, decouple_readout=True)
             value = value.permute(0, 1, 2, 5, 3, 4)
-        elif self.method == "b8f_f3":
+        elif self.method in ("b8f_f3", "condition"):
             from observations import verify_encoding  # experiments/temporal
 
             scan = b["scan"]  # the case's params.csv fields, added by infer.reconstruct
             venc = torch.tensor(verify_encoding(scan), dtype=torch.float32, device=self.device)[None]
+            extra = {}
+            if self.method == "condition":
+                # As the training readers build it (train_scratch.Reader): the scan's whole sampling mask, this tile's
+                # frames, the anatomy from the case id and the voxel size. The fixed test mask is the project
+                # k-t Gaussian one, which is the mask suite's "gaussian" family.
+                extra["descriptor"] = dict(mask=b["acquired"], ts=b["frame_indices"][0].tolist(),
+                                           anatomy=b["case_id"].split("_")[-1], family="gaussian",
+                                           spacing_xyz_mm=[float(v) for v in scan["resolution"].split(";")])
             # The model takes the hybrid-space window as it is (kx already inverse-transformed), x last.
             value = self.model(b["kspace"].permute(0, 1, 3, 2, 5, 6, 4).contiguous(), b["mask"][:, None, None, :, :, :, None],
                                b["coils"].permute(0, 1, 3, 4, 2).contiguous(), b["acceleration"].float(), venc,
-                               nt=int(b["native_shape"][0, 1]), fov=[float(v) for v in scan["FOV"].split(";")])
+                               nt=int(b["native_shape"][0, 1]), fov=[float(v) for v in scan["FOV"].split(";")], **extra)
             value = value.permute(0, 1, 2, 5, 3, 4)
         else:
             from src.models.conditioning import build_m
